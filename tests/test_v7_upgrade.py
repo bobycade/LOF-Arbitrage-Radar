@@ -148,6 +148,28 @@ class TestDataFetcherDualSourceV7(unittest.TestCase):
         rest_params = call_mock.call_args.kwargs['rest_params']
         self.assertEqual(rest_params['thscode'], '161725.SZ,501312.SH')
 
+    def test_eastmoney_skips_fake_par_value(self):
+        fetcher = DataFetcher()
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {
+            'data': {
+                'diff': [
+                    # Off-market C-share placeholder: price=1.0, vol=0, amt=0 -> must be skipped
+                    {'f12': '501006', 'f2': 1.0, 'f3': 0.0, 'f5': 0, 'f6': 0.0, 'f15': 0.0, 'f16': 0.0, 'f17': 0.0},
+                    # Missing '-' dash fields must not crash the batch
+                    {'f12': '160000', 'f2': '-', 'f3': '-', 'f5': '-', 'f6': '-', 'f15': '-', 'f16': '-', 'f17': '-'},
+                    # Real exchange LOF -> must be kept
+                    {'f12': '161226', 'f2': 1.286, 'f3': 0.86, 'f5': 455573, 'f6': 58289268.0, 'f15': 1.286, 'f16': 1.272, 'f17': 1.275},
+                ]
+            }
+        }
+        with patch.object(fetcher.session, 'get', return_value=fake_resp):
+            prices = fetcher._get_market_prices_eastmoney(['501006', '160000', '161226'])
+        self.assertNotIn('501006', prices)
+        self.assertNotIn('160000', prices)
+        self.assertIn('161226', prices)
+        self.assertAlmostEqual(prices['161226']['price'], 1.286)
+
     def test_tencent_fallback_skips_fake_par_value(self):
         fake_resp = MagicMock()
         # 161721: off-market placeholder price=1.0 with vol=0, amt=0 -> MUST be skipped

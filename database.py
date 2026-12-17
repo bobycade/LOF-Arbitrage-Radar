@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 # 数据库版本号，用于迁移判断
 DB_VERSION = 6
 
-# [v7.2] 活跃基金最新快照子查询：锚定库内最新刷新时间与最新有效净值日期（而非当前系统时间），
-# 既确保周末/长假期间展示最近交易日活跃数据，又过滤已退市/场外伪报价等历史陈旧僵尸记录。
+# [v7.2] 活跃基金最新快照子查询：锚定库内最新一次完整刷新批次时间与最新有效净值日期（而非当前系统时间），
+# 既确保周末/长假期间展示最近交易日活跃数据，又严格过滤已退市/场外伪报价等历史陈旧僵尸记录。
 ACTIVE_LATEST_SUBQUERY = """
     SELECT MAX(id)
     FROM premium_history
@@ -30,7 +30,7 @@ ACTIVE_LATEST_SUBQUERY = """
       AND timestamp >= datetime(
             (SELECT MAX(timestamp) FROM premium_history
              WHERE timestamp GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
-            '-1 day'
+            '-2 minutes'
           )
       AND nav_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
       AND nav_date >= date(

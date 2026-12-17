@@ -144,6 +144,15 @@ class DataFetcher:
 
         return prices
 
+    @staticmethod
+    def _safe_float(val, default=0.0):
+        try:
+            if val is None or val == '' or val == '-':
+                return default
+            return float(val)
+        except (ValueError, TypeError):
+            return default
+
     def _get_market_prices_eastmoney(self, fund_codes):
         """二/三级行情兜底：东财 push2 多镜像重试（已修 f15/f16/f17）→ 腾讯行情 qt.gtimg.cn"""
         prices = {}
@@ -168,18 +177,23 @@ class DataFetcher:
                         if data.get('data') and data['data'].get('diff'):
                             for item in data['data']['diff']:
                                 code = item.get('f12', '')
-                                price = item.get('f2')
-                                if price and float(price) > 0:
+                                price_f = self._safe_float(item.get('f2'))
+                                if code and price_f > 0:
+                                    vol = int(self._safe_float(item.get('f5')))
+                                    amt = self._safe_float(item.get('f6'))
+                                    # v7.2: 过滤东财 push2 对场外/退市基金返回的无成交面值占位价 (price=1.0, vol=0, amt=0)
+                                    if vol == 0 and amt == 0 and abs(price_f - 1.0) < 1e-6:
+                                        continue
                                     # f2=最新价, f3=涨跌幅%, f4=涨跌额, f5=成交量, f6=成交额
                                     # f15=最高, f16=最低, f17=今开
                                     prices[code] = {
-                                        'price': float(price),
-                                        'change_pct': float(item.get('f3', 0) or 0),
-                                        'volume': item.get('f5', 0),
-                                        'amount': float(item.get('f6', 0) or 0),
-                                        'high': float(item.get('f15', 0) or 0),
-                                        'low': float(item.get('f16', 0) or 0),
-                                        'open': float(item.get('f17', 0) or 0),
+                                        'price': price_f,
+                                        'change_pct': self._safe_float(item.get('f3')),
+                                        'volume': vol,
+                                        'amount': amt,
+                                        'high': self._safe_float(item.get('f15')),
+                                        'low': self._safe_float(item.get('f16')),
+                                        'open': self._safe_float(item.get('f17')),
                                         'source': 'eastmoney',
                                     }
                             batch_ok = True
