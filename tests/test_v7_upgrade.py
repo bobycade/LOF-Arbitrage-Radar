@@ -148,6 +148,82 @@ class TestDataFetcherDualSourceV7(unittest.TestCase):
         rest_params = call_mock.call_args.kwargs['rest_params']
         self.assertEqual(rest_params['thscode'], '161725.SZ,501312.SH')
 
+    def test_tencent_fallback_skips_fake_par_value(self):
+        fake_resp = MagicMock()
+        # 161721: off-market placeholder price=1.0 with vol=0, amt=0 -> MUST be skipped
+        # 161725: real listed quote -> MUST be kept
+        f_bad = ['51', '招商地产', '161721', '1.000'] + ['0'] * 35
+        f_good = ['51', '白酒LOF', '161725', '0.609'] + ['0'] * 28 + ['-0.49', '0.615', '0.605', '0', '32000', '1964.39', '0']
+        body = f'v_sz161721="{"~".join(f_bad)}";\nv_sz161725="{"~".join(f_good)}";'
+        fake_resp.content = body.encode('gbk')
+        fetcher = DataFetcher(hithink_provider=HithinkProvider(enabled=False))
+        with patch('data_fetcher.requests.get', return_value=fake_resp):
+            res = fetcher._fetch_prices_tencent(['161721', '161725'])
+        self.assertNotIn('161721', res)
+        self.assertIn('161725', res)
+        self.assertAlmostEqual(res['161725']['price'], 0.609)
+
+
+class TestDatabaseFreshnessV72(unittest.TestCase):
+    def test_stale_zombie_rows_excluded_from_leaderboards(self):
+        import sqlite3
+        import tempfile
+        from database import DatabaseManager
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, 'test_lof.db')
+            db = DatabaseManager(db_path=db_path)
+            conn = sqlite3.connect(db_path)
+            c = conn.cursor()
+            # Insert a stale Nov-13 fake par-value zombie row (+326% premium)
+            c.execute('''
+                INSERT INTO premium_history (
+                    fund_code, fund_name, fund_type, market_price, nav, nav_date,
+                    inav, is_inav, premium_rate, discount_rate,
+                    purchase_status, purchase_limit, redemption_status,
+                    net_premium_return, net_discount_return, data_date, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                '161721', '招商沪深300地产', '股票', 1.0, 0.2345, '2026-11-13',
+                0.2345, 0, 326.44, -326.44, '开放申购', 999999999, '开放赎回',
+                326.27, -327.99, '2026-11-13', '2026-11-13 21:34:31'
+            ))
+            # Also insert a malformed nav_date row to verify GLOB guard prevents MAX(nav_date) corruption
+            c.execute('''
+                INSERT INTO premium_history (
+                    fund_code, fund_name, fund_type, market_price, nav, nav_date,
+                    inav, is_inav, premium_rate, discount_rate,
+                    purchase_status, purchase_limit, redemption_status,
+                    net_premium_return, net_discount_return, data_date, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                '169999', '异常净值日期测试基金', '股票', 1.0, 1.0, '未知',
+                1.0, 0, 5.0, -5.0, '开放申购', 999999999, '开放赎回',
+                4.8, -6.5, '', '2026-12-17 20:01:49'
+            ))
+            # Insert a fresh Dec-17 active row
+            c.execute('''
+                INSERT INTO premium_history (
+                    fund_code, fund_name, fund_type, market_price, nav, nav_date,
+                    inav, is_inav, premium_rate, discount_rate,
+                    purchase_status, purchase_limit, redemption_status,
+                    net_premium_return, net_discount_return, data_date, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                '166011', '中欧盛世成长混合A', '混合', 2.414, 2.3518, '2026-12-17',
+                2.3518, 0, 2.64, -2.64, '开放申购', 999999999, '开放赎回',
+                2.44, -4.19, '2026-12-17', '2026-12-17 20:01:49'
+            ))
+            conn.commit()
+            conn.close()
+
+            top = db.get_top_premium_funds(limit=50)
+            all_f = db.get_all_funds()
+            stats = db.get_stats()
+            self.assertEqual([r['code'] for r in top], ['166011'])
+            self.assertEqual([r['code'] for r in all_f], ['166011'])
+            self.assertEqual(stats['total_funds'], 1)
+
 
 class TestAlertFilterLogic(unittest.TestCase):
     def test_alert_skips_non_arbitrageable(self):

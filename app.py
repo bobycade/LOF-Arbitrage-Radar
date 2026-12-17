@@ -22,7 +22,7 @@ import requests as http_requests
 from datetime import datetime, timedelta, timezone
 from data_fetcher import DataFetcher
 from arbitrage_calculator import ArbitrageCalculator
-from database import get_db
+from database import get_db, ACTIVE_LATEST_SUBQUERY
 from auth import login_required, login_optional, do_login, do_logout, get_current_user, is_logged_in, admin_required, log_action
 from notifier import Notifier
 from dotenv import load_dotenv
@@ -111,13 +111,13 @@ def api_status():
             import sqlite3
             conn = sqlite3.connect(db.db_path)
             c = conn.cursor()
-            c.execute('SELECT COUNT(DISTINCT fund_code) FROM premium_history')
+            c.execute(f"SELECT COUNT(*) FROM premium_history WHERE id IN ({ACTIVE_LATEST_SUBQUERY})")
             total_funds = c.fetchone()[0]
-            c.execute("SELECT COUNT(*) FROM premium_history WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code) AND net_premium_return>=1.5")
+            c.execute(f"SELECT COUNT(*) FROM premium_history WHERE id IN ({ACTIVE_LATEST_SUBQUERY}) AND net_premium_return>=1.5")
             premium_count = c.fetchone()[0]
-            c.execute("SELECT COUNT(*) FROM premium_history WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code) AND net_discount_return>=1.5")
+            c.execute(f"SELECT COUNT(*) FROM premium_history WHERE id IN ({ACTIVE_LATEST_SUBQUERY}) AND net_discount_return>=1.5")
             discount_count = c.fetchone()[0]
-            c.execute("SELECT nav_date FROM premium_history ORDER BY timestamp DESC LIMIT 1")
+            c.execute(f"SELECT MAX(nav_date) FROM premium_history WHERE id IN ({ACTIVE_LATEST_SUBQUERY})")
             row = c.fetchone()
             if row and row[0]:
                 nav_date = row[0]

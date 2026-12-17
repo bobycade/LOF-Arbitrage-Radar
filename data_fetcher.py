@@ -231,11 +231,16 @@ class DataFetcher:
                     price = float(fields[3])
                     if price <= 0:
                         continue
+                    vol = int(float(fields[36] or 0))
+                    amt = float(fields[37] or 0) * 10000
+                    # v7.2: 过滤腾讯行情对场外基金/退市基金返回的无成交面值占位价 (price=1.0, vol=0, amt=0)
+                    if vol == 0 and amt == 0 and abs(price - 1.0) < 1e-6:
+                        continue
                     result[code] = {
                         'price': price,
                         'change_pct': float(fields[32] or 0),
-                        'volume': int(float(fields[36] or 0)),
-                        'amount': float(fields[37] or 0) * 10000,
+                        'volume': vol,
+                        'amount': amt,
                         'high': float(fields[33] or 0),
                         'low': float(fields[34] or 0),
                         'source': 'tencent',

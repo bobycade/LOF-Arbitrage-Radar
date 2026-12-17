@@ -9,6 +9,7 @@ LOF套利雷达 - 数据库管理模块 v5.0
 14. [v5.0] 用户管理方法(CRUUD/角色/封禁/重置密码/软删除)
 15. [v6.0] premium_history 去重 + (fund_code, nav_date) 唯一索引，INSERT OR REPLACE 真正生效
 16. [v6.0] set_config 支持插入新 key；新增进程级单例 get_db()
+17. [v7.2] 排行榜与全量查询增加新鲜度子查询 ACTIVE_LATEST_SUBQUERY，过滤历史陈旧僵尸记录（保留原历史行零删除）
 """
 import sqlite3
 from datetime import datetime, timedelta
@@ -19,6 +20,26 @@ logger = logging.getLogger(__name__)
 
 # 数据库版本号，用于迁移判断
 DB_VERSION = 6
+
+# [v7.2] 活跃基金最新快照子查询：锚定库内最新刷新时间与最新有效净值日期（而非当前系统时间），
+# 既确保周末/长假期间展示最近交易日活跃数据，又过滤已退市/场外伪报价等历史陈旧僵尸记录。
+ACTIVE_LATEST_SUBQUERY = """
+    SELECT MAX(id)
+    FROM premium_history
+    WHERE timestamp GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+      AND timestamp >= datetime(
+            (SELECT MAX(timestamp) FROM premium_history
+             WHERE timestamp GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
+            '-1 day'
+          )
+      AND nav_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+      AND nav_date >= date(
+            (SELECT MAX(nav_date) FROM premium_history
+             WHERE nav_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            '-21 days'
+          )
+    GROUP BY fund_code
+"""
 
 
 class DatabaseManager:
@@ -250,7 +271,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            cursor.execute('''
+            cursor.execute(f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
                        inav, is_inav, premium_rate,
@@ -258,7 +279,7 @@ class DatabaseManager:
                        purchase_status, purchase_limit, redemption_status as redeem_status,
                        data_date, nav_change_pct
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
                 AND net_premium_return >= 1.5
                 ORDER BY net_premium_return DESC
@@ -279,7 +300,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            sql = '''
+            sql = f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
                        inav, is_inav,
@@ -289,7 +310,7 @@ class DatabaseManager:
                        purchase_status, purchase_limit, redemption_status as redeem_status,
                        data_date, nav_change_pct
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
             '''
             params = []
@@ -314,7 +335,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            cursor.execute('''
+            cursor.execute(f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
                        inav, is_inav, discount_rate,
@@ -322,7 +343,7 @@ class DatabaseManager:
                        purchase_status, purchase_limit, redemption_status as redeem_status,
                        data_date, nav_change_pct
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
                 AND net_discount_return >= 1.5
                 ORDER BY net_discount_return DESC
@@ -343,7 +364,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            cursor.execute('''
+            cursor.execute(f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
                        inav, is_inav, discount_rate,
@@ -351,7 +372,7 @@ class DatabaseManager:
                        purchase_status, purchase_limit, redemption_status as redeem_status,
                        data_date, nav_change_pct
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
                 AND discount_rate > 0
                 ORDER BY net_discount_return DESC
@@ -372,7 +393,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            sql = '''
+            sql = f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
                        inav, is_inav,
@@ -382,7 +403,7 @@ class DatabaseManager:
                        purchase_status, purchase_limit, redemption_status as redeem_status,
                        data_date, nav_change_pct
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type = 'QDII'
             '''
             params = []
@@ -432,7 +453,7 @@ class DatabaseManager:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            cursor.execute('''
+            cursor.execute(f'''
                 SELECT fund_code AS code, fund_name AS name, fund_type AS type,
                        market_price, market_change_pct, nav, nav_date,
                        inav, is_inav, inav_time,
@@ -443,7 +464,7 @@ class DatabaseManager:
                        redemption_status AS redeem_status,
                        nav_change_pct, data_date, timestamp
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
             ''')
             rows = cursor.fetchall()
             conn.close()
@@ -458,10 +479,10 @@ class DatabaseManager:
             conn = sqlite3.connect(self.db_path)
             cursor = conn.cursor()
 
-            sql = '''
+            sql = f'''
                 SELECT fund_type, COUNT(*) as cnt
                 FROM premium_history
-                WHERE id IN (SELECT MAX(id) FROM premium_history GROUP BY fund_code)
+                WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type IS NOT NULL AND fund_type != ''
             '''
             if not include_qdii:
@@ -1088,8 +1109,8 @@ class DatabaseManager:
             cursor.execute("SELECT COUNT(*) FROM users WHERE date(last_login)=? AND deleted_at IS NULL", (today,))
             stats['login_today'] = cursor.fetchone()[0]
 
-            # 基金数据统计
-            cursor.execute('SELECT COUNT(DISTINCT fund_code) FROM premium_history')
+            # 基金数据统计（仅统计最新活跃池，与前端 /api/status 口径一致）
+            cursor.execute(f'SELECT COUNT(*) FROM premium_history WHERE id IN ({ACTIVE_LATEST_SUBQUERY})')
             stats['total_funds'] = cursor.fetchone()[0]
 
             # 最新数据时间
