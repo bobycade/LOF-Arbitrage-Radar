@@ -1,5 +1,5 @@
 """
-LOF套利雷达 - 数据采集模块 v7.0
+LOF套利雷达 - 数据采集模块 v7.1
 升级与修复:
 1. 使用 LSJZ API 获取申购状态（SGZT/SHZT字段），不再爬网页
 2. 获取净值日期（FSRQ），区分iNAV和NAV
@@ -7,11 +7,14 @@ LOF套利雷达 - 数据采集模块 v7.0
 4. [v6.0] NAV/iNAV 采集改线程池并发；requests.get 直连避免 Session 线程安全问题
 5. [v6.0] 折价套利赎回费默认 1.5%（T+1 赎回，持有<7天惩罚性费率）
 6. [v6.0] 法定节假日休市判断；结果附带当日成交额 amount
-7. [v7.0] 接入同花顺官方 Financial-API 双源架构（Hithink 主源 + 东财自动降级兜底）：
+7. [v7.0] 接入同花顺官方 Financial-API 双源架构（Hithink 主源 + 自动降级兜底）：
    - 场内实时价格快照优先走同花顺官方批量接口（100只/批，零反爬）
    - 修复东财降级路径 high/low 字段错位（f15=最高, f16=最低, f17=今开）
    - 叠加同花顺 QDII 精准元限额（quota）与共享额度类别（classify）
-   - 对高溢价候选标的读取同花顺真实费率（区分场外1折与场内标准费率，24h缓存）
+   - 对高溢价可操作候选标的读取同花顺真实费率（区分场外1折与场内标准费率，24h缓存）
+8. [v7.1] 融合线上热修：
+   - 扩展 LOF 名录发现为 `16/501/502` 前缀与 `LOF)` 名称并集
+   - 行情降级升级为三级兜底：同花顺主源 → 东财 push2 多镜像重试 → 腾讯行情 qt.gtimg.cn
 """
 import requests
 import json
@@ -50,6 +53,9 @@ def _load_holidays():
 
 HOLIDAYS = _load_holidays()
 
+# 东方财富 push2 行情镜像列表（多镜像重试，规避单一 host 对服务器 IP 限流）
+PUSH2_HOSTS = ('https://push2.eastmoney.com', 'https://1.push2.eastmoney.com')
+
 
 def is_market_closed(now):
     """判断指定时刻是否休市（周末或法定节假日）"""
@@ -80,10 +86,13 @@ class DataFetcher:
             lof_list = []
             for item in all_funds:
                 name_raw = str(item[2])
-                # 通过名称中的(LOF)标识筛选，覆盖所有代码前缀（16/501/502/00等）
-                if '(LOF)' not in name_raw.upper():
-                    continue
                 code = str(item[0])
+                # 筛选条件：代码前缀匹配 OR 名称匹配（并集）
+                # 1) 代码前缀：深市 LOF=16 开头，沪市 LOF=501/502 开头（不放宽为 5，51xxxx 是 ETF）
+                # 2) 名称后缀 'LOF)' 覆盖 (LOF)/(QDII-LOF)/(FOF-LOF)
+                name_upper = name_raw.upper()
+                if not (code.startswith(('16', '501', '502')) or 'LOF)' in name_upper):
+                    continue
                 name = name_raw.replace('(LOF)', '').replace('(lof)', '').replace('(后端)', '')
                 ftype = item[3] if len(item) > 3 else ''
                 cat = self._classify(ftype, name)
@@ -121,18 +130,22 @@ class DataFetcher:
                 prices.update(ht_prices)
                 logger.info(f"同花顺主源获取场内价格: {len(ht_prices)}/{len(fund_codes)} 只")
 
-        # 兜底补缺：对主源未覆盖或主源禁用/失败的标的自动回退东方财富
-        missing_codes = [c for c in fund_codes if c not in prices]
+        # 兜底补缺：仅对交易所挂牌代码前缀（过滤场外 0xxxxx 子份额）回退东财多镜像 + 腾讯行情
+        listed_codes = [
+            c for c in fund_codes
+            if str(c).strip().startswith(('15', '16', '18', '50', '51', '52', '56', '58'))
+        ]
+        missing_codes = [c for c in listed_codes if c not in prices]
         if missing_codes:
             em_prices = self._get_market_prices_eastmoney(missing_codes)
             prices.update(em_prices)
             if em_prices:
-                logger.info(f"东财兜底补齐场内价格: {len(em_prices)}/{len(missing_codes)} 只")
+                logger.info(f"兜底补齐场内价格: {len(em_prices)}/{len(missing_codes)} 只")
 
         return prices
 
     def _get_market_prices_eastmoney(self, fund_codes):
-        """东方财富 ulist.np 批量接口（降级兜底；v7.0 修复 f15=最高/f16=最低/f17=今开）"""
+        """二/三级行情兜底：东财 push2 多镜像重试（已修 f15/f16/f17）→ 腾讯行情 qt.gtimg.cn"""
         prices = {}
         batch_size = 100
         for i in range(0, len(fund_codes), batch_size):
@@ -143,31 +156,96 @@ class DataFetcher:
                 secids.append(f'{m}.{code}')
 
             secids_str = ','.join(secids)
-            url = f'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f2,f3,f4,f5,f6,f12,f14,f15,f16,f17&secids={secids_str}'
-            try:
-                resp = self.session.get(url, timeout=15)
-                data = resp.json()
-                if data.get('data') and data['data'].get('diff'):
-                    for item in data['data']['diff']:
-                        code = item.get('f12', '')
-                        price = item.get('f2')
-                        if price and float(price) > 0:
-                            # f2=最新价, f3=涨跌幅%, f4=涨跌额, f5=成交量, f6=成交额
-                            # f15=最高, f16=最低, f17=今开
-                            prices[code] = {
-                                'price': float(price),
-                                'change_pct': float(item.get('f3', 0) or 0),
-                                'volume': item.get('f5', 0),
-                                'amount': float(item.get('f6', 0) or 0),
-                                'high': float(item.get('f15', 0) or 0),
-                                'low': float(item.get('f16', 0) or 0),
-                                'open': float(item.get('f17', 0) or 0),
-                                'source': 'eastmoney',
-                            }
-            except Exception as e:
-                logger.error(f"东财批量价格获取失败(batch {i}): {e}")
+            batch_ok = False
+
+            # 第二级：东财 push2 多镜像重试
+            for host in PUSH2_HOSTS:
+                for attempt in range(1, 3):
+                    url = f'{host}/api/qt/ulist.np/get?fltt=2&fields=f2,f3,f4,f5,f6,f12,f14,f15,f16,f17&secids={secids_str}'
+                    try:
+                        resp = self.session.get(url, timeout=15)
+                        data = resp.json()
+                        if data.get('data') and data['data'].get('diff'):
+                            for item in data['data']['diff']:
+                                code = item.get('f12', '')
+                                price = item.get('f2')
+                                if price and float(price) > 0:
+                                    # f2=最新价, f3=涨跌幅%, f4=涨跌额, f5=成交量, f6=成交额
+                                    # f15=最高, f16=最低, f17=今开
+                                    prices[code] = {
+                                        'price': float(price),
+                                        'change_pct': float(item.get('f3', 0) or 0),
+                                        'volume': item.get('f5', 0),
+                                        'amount': float(item.get('f6', 0) or 0),
+                                        'high': float(item.get('f15', 0) or 0),
+                                        'low': float(item.get('f16', 0) or 0),
+                                        'open': float(item.get('f17', 0) or 0),
+                                        'source': 'eastmoney',
+                                    }
+                            batch_ok = True
+                            break
+                        logger.warning(f"push2响应无数据(batch {i}, host {host}, 第{attempt}次)")
+                    except Exception as e:
+                        logger.warning(f"push2镜像请求失败(batch {i}, host {host}, 第{attempt}次): {e}")
+                    if attempt == 1:
+                        time.sleep(1)
+                if batch_ok:
+                    break
+
+            # 第三级：腾讯行情兜底
+            if not batch_ok:
+                logger.warning(f"东财push2全部镜像失败(batch {i})，回退腾讯行情")
+                fallback = self._fetch_prices_tencent(batch)
+                if fallback:
+                    prices.update(fallback)
+                    logger.info(f"腾讯行情兜底成功(batch {i}, {len(fallback)}只)")
+                else:
+                    logger.error(f"腾讯行情兜底也失败(batch {i})，该批跳过，继续下一批")
             time.sleep(0.3)
         return prices
+
+    def _fetch_prices_tencent(self, batch_codes):
+        """腾讯行情兜底：qt.gtimg.cn 批量接口（保留线上热修）"""
+        try:
+            tencent_codes = []
+            for code in batch_codes:
+                prefix = 'sh' if code.startswith('5') else 'sz'
+                tencent_codes.append(f'{prefix}{code}')
+            url = f'https://qt.gtimg.cn/q={",".join(tencent_codes)}'
+            resp = requests.get(url, headers={
+                'User-Agent': 'Mozilla/5.0',
+                'Referer': 'https://gu.qq.com/',
+            }, timeout=10)
+            text = resp.content.decode('gbk', errors='ignore')
+            result = {}
+            for line in text.split(';'):
+                line = line.strip()
+                m = re.match(r'v_(?:sh|sz)(\d{6})="(.*)"', line)
+                if not m:
+                    continue
+                code = m.group(1)
+                fields = m.group(2).split('~')
+                if len(fields) < 38:
+                    continue
+                try:
+                    price = float(fields[3])
+                    if price <= 0:
+                        continue
+                    result[code] = {
+                        'price': price,
+                        'change_pct': float(fields[32] or 0),
+                        'volume': int(float(fields[36] or 0)),
+                        'amount': float(fields[37] or 0) * 10000,
+                        'high': float(fields[33] or 0),
+                        'low': float(fields[34] or 0),
+                        'source': 'tencent',
+                    }
+                except (ValueError, IndexError) as e:
+                    logger.debug(f"腾讯行情解析跳过 {code}: {e}")
+            return result
+        except Exception as e:
+            logger.error(f"腾讯行情兜底请求失败: {e}")
+            return {}
 
     def get_fund_nav_info(self, fund_code):
         """通过 LSJZ API 获取基金净值信息，包含申购状态和净值日期
