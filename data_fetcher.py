@@ -351,11 +351,15 @@ class DataFetcher:
                         purchase_status = '限制大额'
                         purchase_limit = int(round(qinfo['quota_cny']))
 
-            # 费率：默认保守值；对潜在套利候选（|溢价|>=1.5%）按24h缓存读取同花顺真实费率
+            # 费率：默认保守值；对潜在可操作套利候选按24h缓存读取同花顺真实费率（暂停申购的纯溢价标的不消耗接口额度）
             purchase_fee = 0.0015 if fund['type'] == 'QDII' else 0.0012
             purchase_fee_standard = 0.015 if fund['type'] == 'QDII' else 0.012
             redemption_fee = 0.015
-            if self.hithink and self.hithink.enabled and (premium_rate >= 1.5 or discount_rate >= 1.5):
+            need_real_fee = (
+                (premium_rate >= 1.5 and purchase_status != '暂停申购')
+                or (discount_rate >= 1.5 and redemption_status != '暂停赎回')
+            )
+            if self.hithink and self.hithink.enabled and need_real_fee:
                 real_fees = self.hithink.get_fund_fees(code)
                 if real_fees:
                     if real_fees.get('purchase_fee_discounted') is not None:

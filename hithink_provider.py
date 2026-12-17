@@ -207,13 +207,20 @@ class HithinkProvider:
     def get_market_prices_batch(self, fund_codes: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """Fetch real-time on-market LOF/ETF prices (100 codes/batch).
 
+        Skips pure off-market share codes (0xxxxx) that are not listed on SH/SZ exchanges
+        to avoid wasted batches and upstream validation errors.
+
         Returns dict keyed by bare 6-digit fund code matching `DataFetcher` schema:
         `{code: {price, change_pct, volume, amount, high, low, open, turnover_ratio, source}}`.
         """
         if not self.enabled or not fund_codes:
             return {}
         prices: Dict[str, Dict[str, Any]] = {}
-        thscodes = [to_exchange_thscode(c) for c in fund_codes]
+        listed_codes = [
+            str(c).strip() for c in fund_codes
+            if str(c).strip().startswith(("15", "16", "18", "50", "51", "52", "56", "58"))
+        ]
+        thscodes = [to_exchange_thscode(c) for c in listed_codes]
         for batch in _chunked(thscodes, 100):
             csv_codes = ",".join(batch)
             res = self._call(

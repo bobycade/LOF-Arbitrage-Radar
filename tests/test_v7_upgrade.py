@@ -140,6 +140,14 @@ class TestDataFetcherDualSourceV7(unittest.TestCase):
         self.assertEqual(prices['161725']['source'], 'hithink')
         self.assertEqual(prices['161226']['source'], 'eastmoney')
 
+    def test_hithink_skips_off_market_codes(self):
+        provider = HithinkProvider(backend='rest', api_key='dummy-key', enabled=True)
+        with patch.object(provider, '_call', return_value={'ok': True, 'data': {'item': []}}) as call_mock:
+            provider.get_market_prices_batch(['001883', '015598', '161725', '501312'])
+        call_mock.assert_called_once()
+        rest_params = call_mock.call_args.kwargs['rest_params']
+        self.assertEqual(rest_params['thscode'], '161725.SZ,501312.SH')
+
 
 class TestAlertFilterLogic(unittest.TestCase):
     def test_alert_skips_non_arbitrageable(self):
