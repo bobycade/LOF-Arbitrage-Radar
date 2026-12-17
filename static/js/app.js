@@ -2,6 +2,7 @@
 let currentTab = 'premium';
 let currentData = { premium: [], discount: [], qdii: [] };
 let originalData = { premium: [], discount: [], qdii: [] };
+let latestPoolNavDate = '';
 let favorites = [];
 let currentPage = { premium: 1, discount: 1, qdii: 1, favorites: 1 };
 const REFRESH_INTERVAL = 300000; // 5分钟
@@ -227,17 +228,17 @@ async function loadData(type) {
         const response = await fetch(url);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const result = await response.json();
+        if (result.latest_nav_date) latestPoolNavDate = result.latest_nav_date;
         const data = result.data || result || [];
         originalData[type] = [...data];
         currentData[type] = [...data];
-        const filterCheckbox = document.getElementById(`${type}Filter`);
-        if (filterCheckbox && filterCheckbox.checked) applyFilter(type, false);
+        applyFilter(type, false);
         if (sortState[type].key) sortTable(type, sortState[type].key, false);
         renderTable(type);
         checkNotifications(type, data);
     } catch (error) {
         console.error(`加载${type}数据失败:`, error);
-        const colSpan = type === 'qdii' || type === 'premium' ? 11 : 10;
+        const colSpan = type === 'qdii' || type === 'premium' ? 12 : 11;
         document.getElementById(`${type}TableBody`).innerHTML =
             `<tr><td colspan="${colSpan}" style="text-align:center;color:#f44336;">加载失败: ${error.message}</td></tr>`;
     }
@@ -257,14 +258,88 @@ function adaptItem(item) {
         discount_profit: discProfit,
         premium_rate: item.premium_rate ?? '-',
         discount_rate: item.discount_rate ?? '-',
+        amount: parseFloat(item.amount) || 0,
+        net_premium_on_market: (item.net_premium_on_market !== null && item.net_premium_on_market !== undefined) ? parseFloat(item.net_premium_on_market) : null,
+        price_source: item.price_source || '',
+        nav_source: item.nav_source || '',
+        shared_quota_classes: item.shared_quota_classes || '',
+        est_daily_gross_cny: (item.est_daily_gross_cny !== null && item.est_daily_gross_cny !== undefined) ? parseFloat(item.est_daily_gross_cny) : null,
+        inav_time: item.inav_time || '',
     };
+}
+
+// ========== v7.3 实操准确度格式化辅助函数 ==========
+function formatTurnover(amt) {
+    const v = parseFloat(amt) || 0;
+    if (v <= 0) return '<span class="turnover-zero" title="当日无成交，谨防停牌或流动性枯竭">无成交</span>';
+    if (v < 10000) return `<span class="turnover-low" title="成交额不足1万，流动性极弱">${Math.round(v)}元</span>`;
+    if (v < 1000000) return `<span class="turnover-low" title="成交额低于100万，实盘易有明显滑点">${(v / 10000).toFixed(1)}万</span>`;
+    if (v < 100000000) return `<span class="turnover-ok">${(v / 10000).toFixed(0)}万</span>`;
+    return `<span class="turnover-ok">${(v / 100000000).toFixed(2)}亿</span>`;
+}
+
+function formatNavDateCell(d) {
+    const dt = d.nav_date || '-';
+    let badge = '';
+    if (dt !== '-' && latestPoolNavDate && dt < latestPoolNavDate) {
+        const diffDays = Math.round((new Date(latestPoolNavDate) - new Date(dt)) / 86400000);
+        const label = diffDays >= 2 ? `T-${diffDays}旧净值` : '旧净值';
+        badge = ` <span class="badge-stale" title="净值日期(${dt})落后于活跃池最新净值日(${latestPoolNavDate})，注意盘后/隔夜时间差！">${label}</span>`;
+    }
+    let srcTag = '';
+    const ns = d.nav_source || '';
+    if (ns.startsWith('hithink+em')) {
+        srcTag = `<div class="cell-sub"><span class="badge-src badge-src-ht" title="同花顺官方与东财净值交叉校验一致">同花顺✓</span></div>`;
+    } else if (ns.startsWith('hithink')) {
+        srcTag = `<div class="cell-sub"><span class="badge-src badge-src-ht" title="同花顺官方净值抢先更新">同花顺新</span></div>`;
+    } else if (ns) {
+        srcTag = `<div class="cell-sub"><span class="badge-src" title="东财LSJZ净值">东财</span></div>`;
+    }
+    return `<div>${dt}${badge}</div>${srcTag}`;
+}
+
+function formatRefNavCell(d) {
+    if (d.is_inav && d.inav && d.inav_time) {
+        const title = `官方净值 ${d.nav || '-'} (${d.nav_date || '-'})；参考估算依据: ${d.inav_time}`;
+        return `<div title="${esc(title)}">${d.inav} <span class="badge-est">估</span></div><div class="cell-sub est-sub" title="${esc(title)}">${d.inav_time}</div>`;
+    }
+    return `${d.nav || '-'}`;
+}
+
+function formatProfitCell(d, calcBtn, isDiscount) {
+    let sub = '';
+    if (!isDiscount && d.net_premium_on_market !== null) {
+        const cls = d.net_premium_on_market >= 1.5 ? 'cell-sub sub-good' : 'cell-sub';
+        sub = `<div class="${cls}" title="按同花顺真实场内标准申购费扣除后的预期净收益">场内标准: ${d.net_premium_on_market}%</div>`;
+    }
+    return `<div>${d.profit_after_fee}%${calcBtn}</div>${sub}`;
+}
+
+function formatPurchaseStatusCell(d) {
+    const base = `${getStatusLabel(d.purchase_status)}${_ggLink(d.code)}`;
+    if (!(d.purchase_status || '').includes('限')) return base;
+    let extra = '';
+    const lim = d.purchase_limit;
+    if (lim !== null && lim !== undefined) {
+        if (lim === -2) {
+            extra += `<div class="cell-sub limit-warn" title="东财未披露具体限额金额，请点击右上角↗查看最新公告">限额待查公告</div>`;
+        } else if (lim > 0) {
+            const limText = lim >= 10000 ? `${(lim / 10000).toFixed(lim % 10000 === 0 ? 0 : 1)}万` : `${lim}元`;
+            const grossText = (d.est_daily_gross_cny !== null && d.est_daily_gross_cny > 0) ? ` ≈${d.est_daily_gross_cny}元/户` : '';
+            extra += `<div class="cell-sub limit-tag">限${limText}${grossText}</div>`;
+        }
+    }
+    if (d.shared_quota_classes) {
+        extra += `<div class="cell-sub shared-tag" title="同花顺官方披露共享日申购额度份额（拖拉机注意）">共享:${d.shared_quota_classes}</div>`;
+    }
+    return `<div>${base}</div>${extra}`;
 }
 
 function renderTable(type) {
     const tableBody = document.getElementById(`${type}TableBody`);
     const data = currentData[type];
     if (!data || data.length === 0) {
-        const colSpan = (type === 'qdii' || type === 'premium') ? 11 : 10;
+        const colSpan = (type === 'qdii' || type === 'premium') ? 12 : 11;
         tableBody.innerHTML = `<tr><td colspan="${colSpan}" style="text-align:center;color:#999;">暂无数据</td></tr>`;
         return;
     }
@@ -278,35 +353,38 @@ function renderTable(type) {
         const statusHtml = isUnk
             ? `<span class="unknown-price" onclick="showRiskWarning('${d.code}','${esc(d.name)}')">赎回价未知</span>`
             : getStatusLabel(d.redeem_status);
-        const calcBtn = `<button class="row-calc-btn" onclick="openCalculatorWith('${d.code}','${esc(d.name)}','${d.type||''}','${d.market_price||0}','${d.nav||0}','${d.premium_rate !== '-' ? d.premium_rate : d.discount_rate}','${d.profit_after_fee}','${d.purchase_status||''}','${d.redeem_status||''}')">计算</button>`;
+        const refNavVal = (d.is_inav && d.inav) ? d.inav : (d.nav || 0);
+        const calcBtn = `<button class="row-calc-btn" onclick="openCalculatorWith('${d.code}','${esc(d.name)}','${d.type||''}','${d.market_price||0}','${refNavVal}','${d.premium_rate !== '-' ? d.premium_rate : d.discount_rate}','${d.profit_after_fee}','${d.purchase_status||''}','${d.redeem_status||''}')">计算</button>`;
 
-        // 溢价和QDII都显示11列（溢价率 + 折价率分开）
+        // 溢价和QDII都显示12列（含成交额）
         if (type === 'premium' || type === 'qdii') {
             return `<tr>
                 <td>${favBtn} ${d.code||'-'}</td>
                 <td>${d.name||'-'}</td>
                 <td>${d.type||'-'}</td>
-                <td>${d.nav_date||'-'}</td>
+                <td>${formatNavDateCell(d)}</td>
                 <td>${d.market_price||'-'}</td>
-                <td>${d.nav||'-'}</td>
+                <td>${formatTurnover(d.amount)}</td>
+                <td>${formatRefNavCell(d)}</td>
                 <td class="${parseFloat(d.premium_rate)>0?'profit-positive':'profit-negative'}">${d.premium_rate}%</td>
                 <td class="${parseFloat(d.discount_rate)>0?'profit-positive':'profit-negative'}">${d.discount_rate}%</td>
-                <td class="${pc}">${d.profit_after_fee}%${calcBtn}</td>
-                <td>${getStatusLabel(d.purchase_status)}${_ggLink(d.code)}</td>
+                <td class="${pc}">${formatProfitCell(d, calcBtn, false)}</td>
+                <td>${formatPurchaseStatusCell(d)}</td>
                 <td>${statusHtml}</td>
             </tr>`;
         }
-        // 折价标签10列
+        // 折价标签11列（含成交额）
         return `<tr>
             <td>${favBtn} ${d.code||'-'}</td>
             <td>${d.name||'-'}</td>
             <td>${d.type||'-'}</td>
-            <td>${d.nav_date||'-'}</td>
+            <td>${formatNavDateCell(d)}</td>
             <td>${d.market_price||'-'}</td>
-            <td>${d.nav||'-'}</td>
+            <td>${formatTurnover(d.amount)}</td>
+            <td>${formatRefNavCell(d)}</td>
             <td class="${pc}">${d.discount_rate}%</td>
-            <td class="${pc}">${d.profit_after_fee}%${calcBtn}</td>
-            <td>${getStatusLabel(d.purchase_status)}${_ggLink(d.code)}</td>
+            <td class="${pc}">${formatProfitCell(d, calcBtn, true)}</td>
+            <td>${formatPurchaseStatusCell(d)}</td>
             <td>${statusHtml}</td>
         </tr>`;
     }).join('');
@@ -322,7 +400,7 @@ function sortTable(type, key, render = true) {
     document.querySelectorAll(`#${type} th`).forEach(th => th.classList.remove('sort-asc','sort-desc'));
     const th = document.querySelector(`#${type} th[data-sort="${key}"]`);
     if (th) th.classList.add(`sort-${sortState[type].direction}`);
-    const numKeys = ['market_price','nav','premium_rate','discount_rate','profit_after_fee','net_return','net_premium_return','net_discount_return'];
+    const numKeys = ['market_price','amount','nav','premium_rate','discount_rate','profit_after_fee','net_premium_on_market','net_return','net_premium_return','net_discount_return'];
     currentData[type].sort((a, b) => {
         const da = adaptItem(a), db = adaptItem(b);
         let av = da[key] ?? (key === 'profit_after_fee' ? (da.net_return ?? 0) : '');
@@ -336,11 +414,30 @@ function sortTable(type, key, render = true) {
 // ========== 筛选 ==========
 function applyFilter(type, render = true) {
     const fc = document.getElementById(`${type}Filter`);
+    const liq = document.getElementById(`${type}LiquidityFilter`);
+    const fresh = document.getElementById(`${type}FreshNavFilter`);
     const sb = document.getElementById(`${type}Search`);
     if (!originalData[type]) return;
     let d = [...originalData[type]];
-    if (fc && fc.checked) d = d.filter(i => { const a = adaptItem(i); return (a.purchase_status==='开放申购'||a.purchase_status==='场内买入')&&(a.redeem_status==='开放赎回'||a.redeem_status==='场内卖出'); });
-    if (sb && sb.value.trim()) { const q = sb.value.trim().toLowerCase(); d = d.filter(i => (i.code&&i.code.toLowerCase().includes(q))||(i.name&&i.name.toLowerCase().includes(q))); }
+    if (fc && fc.checked) {
+        d = d.filter(i => {
+            const a = adaptItem(i);
+            if (type === 'discount') {
+                return a.redeem_status === '开放赎回' || a.redeem_status === '场内卖出';
+            }
+            return a.purchase_status === '开放申购' || a.purchase_status === '限制大额' || a.purchase_status === '场内买入';
+        });
+    }
+    if (liq && liq.checked) {
+        d = d.filter(i => (parseFloat(i.amount) || 0) >= 1000000);
+    }
+    if (fresh && fresh.checked && latestPoolNavDate) {
+        d = d.filter(i => !i.nav_date || i.nav_date >= latestPoolNavDate);
+    }
+    if (sb && sb.value.trim()) {
+        const q = sb.value.trim().toLowerCase();
+        d = d.filter(i => (i.code && i.code.toLowerCase().includes(q)) || (i.name && i.name.toLowerCase().includes(q)));
+    }
     currentData[type] = d;
     if (render) renderTable(type);
 }
@@ -348,18 +445,20 @@ function applyFilter(type, render = true) {
 // ========== CSV导出 ==========
 function exportCSV(type) {
     let data, filename, headers;
-    if (type === 'premium') { data = currentData.premium; filename = `溢价套利_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','参考净值','溢价率','扣费后收益','申购状态','赎回状态']; }
-    else if (type === 'discount') { data = currentData.discount; filename = `折价套利_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','参考净值','折价率','扣费后收益','申购状态','赎回状态']; }
-    else if (type === 'qdii') { data = currentData.qdii; filename = `QDII专区_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','参考净值','溢价率','折价率','扣费后收益','申购状态','赎回状态']; }
+    if (type === 'premium') { data = currentData.premium; filename = `溢价套利_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','成交额(元)','参考净值','溢价率','扣费后收益(1折)','场内标准费率收益','申购状态','申购限额(元)','赎回状态','净值来源']; }
+    else if (type === 'discount') { data = currentData.discount; filename = `折价套利_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','成交额(元)','参考净值','折价率','扣费后收益','申购状态','赎回状态','净值来源']; }
+    else if (type === 'qdii') { data = currentData.qdii; filename = `QDII专区_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','成交额(元)','参考净值','估值备注','溢价率','折价率','扣费后收益(1折)','场内标准费率收益','申购状态','申购限额(元)','赎回状态','净值来源']; }
     else if (type === 'favorites') { data = favorites; filename = `我的自选_${new Date().toLocaleDateString('zh-CN')}.csv`; headers = ['基金代码','基金名称','类型','净值日期','场内价格','参考净值','溢价/折价率','扣费后收益','申购状态','赎回状态']; }
     if (!data || data.length === 0) { alert('暂无数据可导出'); return; }
     let csv = '\ufeff' + headers.join(',') + '\n';
     data.forEach(item => {
         const r = type === 'qdii' ?
-            [item.code,item.name,item.type,item.nav_date,item.market_price,item.nav,item.premium_rate,item.discount_rate,item.profit_after_fee,item.purchase_status,item.redeem_status].map(escCSV).join(',') :
-            type === 'favorites' ?
-            [item.code,item.name,item.type,item.nav_date,item.market_price,item.nav,item.rate,item.profit_after_fee,item.purchase_status,item.redeem_status].map(escCSV).join(',') :
-            [item.code,item.name,item.type,item.nav_date,item.market_price,item.nav,item.premium_rate||item.discount_rate,item.profit_after_fee,item.purchase_status,item.redeem_status].map(escCSV).join(',');
+            [item.code,item.name,item.type,item.nav_date,item.market_price,item.amount||0,item.is_inav?item.inav:item.nav,item.inav_time||'',item.premium_rate,item.discount_rate,item.profit_after_fee,item.net_premium_on_market??'',item.purchase_status,item.purchase_limit??'',item.redeem_status,item.nav_source||''].map(escCSV).join(',') :
+            type === 'premium' ?
+            [item.code,item.name,item.type,item.nav_date,item.market_price,item.amount||0,item.is_inav?item.inav:item.nav,item.premium_rate,item.profit_after_fee,item.net_premium_on_market??'',item.purchase_status,item.purchase_limit??'',item.redeem_status,item.nav_source||''].map(escCSV).join(',') :
+            type === 'discount' ?
+            [item.code,item.name,item.type,item.nav_date,item.market_price,item.amount||0,item.is_inav?item.inav:item.nav,item.discount_rate,item.profit_after_fee,item.purchase_status,item.redeem_status,item.nav_source||''].map(escCSV).join(',') :
+            [item.code,item.name,item.type,item.nav_date,item.market_price,item.nav,item.rate,item.profit_after_fee,item.purchase_status,item.redeem_status].map(escCSV).join(',');
         csv += r + '\n';
     });
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -438,6 +537,7 @@ async function loadStatus() {
         const res = await fetch('/api/status');
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const status = await res.json();
+        if (status.nav_date) latestPoolNavDate = status.nav_date;
         if (status.is_refreshing || status.refreshing) {
             rs.textContent = '正在刷新中...';
             rs.className = 'refresh-status refreshing';

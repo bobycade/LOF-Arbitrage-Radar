@@ -56,6 +56,42 @@ HOLIDAYS = _load_holidays()
 # 东方财富 push2 行情镜像列表（多镜像重试，规避单一 host 对服务器 IP 限流）
 PUSH2_HOSTS = ('https://push2.eastmoney.com', 'https://1.push2.eastmoney.com')
 
+# [v7.3] QDII / 商品 LOF 纯指数与单品基准映射（仅在 基准交易日期 > 官方净值日期 时触发隔夜校准，杜绝重复计算）
+QDII_BENCHMARK_CODE_MAP = {
+    '161130': ('usQQQ', '纳指QQQ'),
+    '161125': ('usSPY', '标普SPY'),
+    '161128': ('usXLK', '美科技XLK'),
+    '161127': ('usXBI', '美生科XBI'),
+    '161126': ('usXLV', '美医疗XLV'),
+    '501225': ('usSOXX', '半导体SOXX'),
+    '162411': ('usXOP', '标普油气XOP'),
+    '501018': ('usUSO', '美原油USO'),
+    '160723': ('usUSO', '美原油USO'),
+    '161129': ('usUSO', '美原油USO'),
+    '160416': ('usIXC', '全球油IXC'),
+    '162719': ('usXLE', '美能源XLE'),
+    '160719': ('usGLD', '黄金GLD'),
+    '161116': ('usGLD', '黄金GLD'),
+    '164824': ('usINDA', '印度INDA'),
+    '164906': ('usKWEB', '中概KWEB'),
+    '160644': ('usKWEB', '中概KWEB'),
+    '160924': ('hkHSI', '恒生指数'),
+    '160717': ('hkHSI', '恒生指数'),
+    '501301': ('hkHSTECH', '恒生科技'),
+}
+
+QDII_BENCHMARK_KEYWORD_RULES = (
+    ('纳斯达克100', ('usQQQ', '纳指QQQ')),
+    ('纳指100', ('usQQQ', '纳指QQQ')),
+    ('标普500', ('usSPY', '标普SPY')),
+    ('标普信息科技', ('usXLK', '美科技XLK')),
+    ('标普生物科技', ('usXBI', '美生科XBI')),
+    ('标普医疗', ('usXLV', '美医疗XLV')),
+    ('恒生科技', ('hkHSTECH', '恒生科技')),
+    ('德国', ('usEWG', '德国EWG')),
+    ('日经', ('usEWJ', '日本EWJ')),
+)
+
 
 def is_market_closed(now):
     """判断指定时刻是否休市（周末或法定节假日）"""
@@ -329,6 +365,136 @@ class DataFetcher:
             pass
         return None
 
+    @staticmethod
+    def _match_qdii_benchmark(code, name=''):
+        """仅对纯指数/单品 QDII 匹配隔夜外盘基准 (bm_code, bm_label)，主动选股型不强行套基准"""
+        if code in QDII_BENCHMARK_CODE_MAP:
+            return QDII_BENCHMARK_CODE_MAP[code]
+        for kw, pair in QDII_BENCHMARK_KEYWORD_RULES:
+            if kw in (name or ''):
+                return pair
+        return None
+
+    def _fetch_qdii_benchmarks(self):
+        """单次批量拉取海外 ETF/港股基准最新收盘日与涨跌幅（用于 QDII 滞后净值隔夜校准）"""
+        tickers = sorted(
+            {v[0] for v in QDII_BENCHMARK_CODE_MAP.values()}
+            | {v[0] for _, v in QDII_BENCHMARK_KEYWORD_RULES}
+        )
+        if not tickers:
+            return {}
+        try:
+            url = f'https://qt.gtimg.cn/q={",".join(tickers)}'
+            resp = requests.get(
+                url,
+                headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://gu.qq.com/'},
+                timeout=10,
+            )
+            text = resp.content.decode('gbk', errors='ignore')
+            out = {}
+            for line in text.split(';'):
+                line = line.strip()
+                m = re.match(r'v_([a-zA-Z0-9._-]+)="(.*)"', line)
+                if not m:
+                    continue
+                ticker = m.group(1)
+                fields = m.group(2).split('~')
+                if len(fields) < 35:
+                    continue
+                chg_pct = self._safe_float(fields[32], default=None)
+                raw_time = (fields[30] or '').strip()
+                dm = re.search(r'(\d{4})[-/](\d{2})[-/](\d{2})', raw_time)
+                if chg_pct is None or not dm:
+                    continue
+                bm_date = f'{dm.group(1)}-{dm.group(2)}-{dm.group(3)}'
+                out[ticker] = {
+                    'date': bm_date,
+                    'chg_pct': chg_pct,
+                    'price': self._safe_float(fields[3]),
+                }
+            return out
+        except Exception as e:
+            logger.warning(f"获取QDII海外基准失败（不影响主流程）: {e}")
+            return {}
+
+    def _reconcile_nav_with_hithink(self, priced_codes, nav_info_map):
+        """[v7.3] 用同花顺官方 nav-snapshot 与东财 LSJZ 交叉校验；仅在数值不一致或东财缺失时查精确 nav_date 择新"""
+        if not (self.hithink and self.hithink.enabled and priced_codes):
+            for info in nav_info_map.values():
+                info.setdefault('nav_source', 'eastmoney')
+            return
+
+        ht_snaps = self.hithink.get_nav_snapshot_batch(priced_codes)
+        if not ht_snaps:
+            for info in nav_info_map.values():
+                info.setdefault('nav_source', 'eastmoney')
+            return
+
+        consistent_cnt = 0
+        upgraded_cnt = 0
+        fallback_cnt = 0
+        need_date_check = []
+
+        for code in priced_codes:
+            em_info = nav_info_map.get(code)
+            ht_snap = ht_snaps.get(code)
+            if em_info and ht_snap:
+                if abs(ht_snap['unit_nav'] - em_info['nav']) <= 1e-4:
+                    em_info['nav_source'] = 'hithink+em'
+                    consistent_cnt += 1
+                else:
+                    need_date_check.append(code)
+            elif em_info:
+                em_info['nav_source'] = 'eastmoney'
+            elif ht_snap:
+                need_date_check.append(code)
+
+        if need_date_check:
+            workers = 5 if self.hithink.backend == 'rest' else 1
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                fut_map = {ex.submit(self.hithink.get_latest_nav_with_date, c): c for c in need_date_check}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    code = fut_map[fut]
+                    try:
+                        ht_dated = fut.result()
+                    except Exception:
+                        ht_dated = None
+                    em_info = nav_info_map.get(code)
+                    if not ht_dated or not ht_dated.get('nav_date'):
+                        if em_info:
+                            em_info['nav_source'] = 'eastmoney'
+                        continue
+
+                    if not em_info:
+                        nav_info_map[code] = {
+                            'nav': ht_dated['nav'],
+                            'acc_nav': ht_dated['acc_nav'],
+                            'nav_date': ht_dated['nav_date'],
+                            'nav_change_pct': ht_dated['nav_change_pct'],
+                            'purchase_status': '',
+                            'redemption_status': '',
+                            'nav_type': '',
+                            'is_inav': False,
+                            'nav_source': 'hithink',
+                        }
+                        fallback_cnt += 1
+                    else:
+                        em_date = em_info.get('nav_date') or ''
+                        if ht_dated['nav_date'] >= em_date:
+                            em_info['nav'] = ht_dated['nav']
+                            em_info['nav_date'] = ht_dated['nav_date']
+                            if ht_dated['nav_date'] > em_date:
+                                em_info['nav_change_pct'] = ht_dated['nav_change_pct']
+                                upgraded_cnt += 1
+                            em_info['nav_source'] = 'hithink'
+                        else:
+                            em_info['nav_source'] = 'eastmoney'
+
+        logger.info(
+            f"同花顺官方净值交叉校验: 双源一致={consistent_cnt}, "
+            f"同花顺抢先更新={upgraded_cnt}, 东财缺失补齐={fallback_cnt}, 待核对={len(need_date_check)}"
+        )
+
     def fetch_all_data(self, fund_list=None):
         """采集全部基金数据
         交易时间: 优先用iNAV（盘中估值），否则用历史净值
@@ -346,14 +512,14 @@ class DataFetcher:
         codes = [f['code'] for f in fund_list]
         logger.info(f"批量获取 {len(codes)} 只基金场内价格...")
         prices = self.get_market_prices_batch(codes)
-        logger.info(f"获取到 {len(prices)} 只价格")
+        priced_codes = [c for c in codes if c in prices]
+        logger.info(f"获取到 {len(prices)} 只场内价格（跳过 {len(codes) - len(priced_codes)} 只无场内报价代码）")
 
-        # Step 2: 批量获取NAV信息（包含申购状态和净值日期）
-        # 用 LSJZ API 一次性获取净值+申购状态（v6.0: 线程池并发）
-        logger.info("获取净值和申购状态（并发）...")
+        # Step 2: 仅为有场内价格的活跃标的获取东财 LSJZ（净值+申赎状态）
+        logger.info(f"获取 {len(priced_codes)} 只活跃标的净值和申购状态（并发）...")
         nav_info_map = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            future_to_code = {executor.submit(self.get_fund_nav_info, code): code for code in codes}
+            future_to_code = {executor.submit(self.get_fund_nav_info, code): code for code in priced_codes}
             for i, future in enumerate(concurrent.futures.as_completed(future_to_code)):
                 code = future_to_code[future]
                 try:
@@ -362,12 +528,15 @@ class DataFetcher:
                         nav_info_map[code] = info
                 except Exception as e:
                     logger.debug(f"NAV获取失败 {code}: {e}")
-                if (i + 1) % 50 == 0:
-                    logger.info(f"NAV进度: {i + 1}/{len(codes)}")
+                if (i + 1) % 100 == 0:
+                    logger.info(f"NAV进度: {i + 1}/{len(priced_codes)}")
 
-        logger.info(f"获取到 {len(nav_info_map)} 只NAV信息")
+        logger.info(f"东财 LSJZ 获取到 {len(nav_info_map)} 只NAV信息")
 
-        # Step 3: 获取iNAV（盘中估值，仅在交易时间有效）
+        # Step 2.5: [v7.3] 同花顺官方净值交叉校验 & 抢先更新（消除盘后东财延迟导致的旧净值假溢价）
+        self._reconcile_nav_with_hithink(priced_codes, nav_info_map)
+
+        # Step 3: 获取iNAV（盘中估值，仅在交易时间有效，且仅拉活跃场内标的）
         now = datetime.now()
         is_trading_time = (not is_market_closed(now) and
                            ((9, 30) <= (now.hour, now.minute) <= (11, 30) or
@@ -377,7 +546,7 @@ class DataFetcher:
         if is_trading_time:
             logger.info("交易时间内，获取iNAV（并发）...")
             with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-                future_to_code = {executor.submit(self.get_inav, code): code for code in codes}
+                future_to_code = {executor.submit(self.get_inav, code): code for code in priced_codes}
                 for i, future in enumerate(concurrent.futures.as_completed(future_to_code)):
                     code = future_to_code[future]
                     try:
@@ -386,8 +555,8 @@ class DataFetcher:
                             inav_map[code] = inav
                     except Exception as e:
                         logger.debug(f"iNAV获取失败 {code}: {e}")
-                    if (i + 1) % 50 == 0:
-                        logger.info(f"iNAV进度: {i + 1}/{len(codes)}")
+                    if (i + 1) % 100 == 0:
+                        logger.info(f"iNAV进度: {i + 1}/{len(priced_codes)}")
             logger.info(f"获取到 {len(inav_map)} 只iNAV")
 
         # Step 3.5: 获取同花顺官方 QDII 精准限额与共享额度类别（半小时缓存，1 次调用）
@@ -396,6 +565,10 @@ class DataFetcher:
             qdii_quota_map = self.hithink.get_qdii_quota_map()
             if qdii_quota_map:
                 logger.info(f"同花顺 QDII 精准限额加载: {len(qdii_quota_map)} 只")
+
+        # Step 3.6: [v7.3] 获取海外 ETF / 港股基准（严格日期门槛：仅 基准交易日 > 官方净值日 时估算）
+        qdii_benchmarks = self._fetch_qdii_benchmarks()
+        qdii_est_cnt = 0
 
         # Step 4: 合并数据
         for fund in fund_list:
@@ -409,8 +582,9 @@ class DataFetcher:
             market_price = price_info['price']
             nav = nav_info['nav']
             nav_date = nav_info['nav_date']
+            nav_source = nav_info.get('nav_source', 'eastmoney')
 
-            # 确定使用iNAV还是NAV
+            # 确定使用 iNAV（A股盘中估值）还是 QDII 基准隔夜校准估算，或官方 NAV
             inav_info = inav_map.get(code)
             if inav_info:
                 ref_nav = inav_info['nav']
@@ -422,6 +596,20 @@ class DataFetcher:
                 is_inav = False
                 inav_time = ''
                 display_date = nav_date
+
+                # [v7.3] 对纯指数/单品 QDII，若外盘基准已有晚于 nav_date 的新收盘日，则叠加隔夜涨跌幅估算参考净值
+                if fund['type'] in ('QDII', '商品') and nav_date:
+                    bm_match = self._match_qdii_benchmark(code, fund.get('name', ''))
+                    if bm_match:
+                        bm_ticker, bm_label = bm_match
+                        bm = qdii_benchmarks.get(bm_ticker)
+                        if bm and bm['date'] > nav_date:
+                            ref_nav = round(nav * (1.0 + bm['chg_pct'] / 100.0), 4)
+                            is_inav = True
+                            inav_time = f"{bm_label}{bm['chg_pct']:+.2f}%({bm['date'][5:]})"
+                            display_date = f"{nav_date} {inav_time}"
+                            nav_source = f"{nav_source}+est"
+                            qdii_est_cnt += 1
 
             if not ref_nav or ref_nav <= 0:
                 continue
@@ -473,6 +661,7 @@ class DataFetcher:
                 'market_price': round(market_price, 4),
                 'market_change_pct': round(price_info.get('change_pct', 0), 2),
                 'price_source': price_info.get('source', 'eastmoney'),
+                'nav_source': nav_source,
                 'nav': round(nav, 4),          # 最新收盘净值
                 'nav_date': nav_date,           # 净值日期
                 'inav': round(ref_nav, 4),      # 参考净值（交易时间=iNAV，非交易时间=NAV）
@@ -494,7 +683,7 @@ class DataFetcher:
             })
 
         elapsed = time.time() - start_time
-        logger.info(f"采集完成: {len(results)}只, 耗时{elapsed:.1f}秒")
+        logger.info(f"采集完成: {len(results)}只 (QDII隔夜基准校准 {qdii_est_cnt} 只), 耗时{elapsed:.1f}秒")
         return results
 
     @staticmethod
@@ -516,7 +705,8 @@ class DataFetcher:
                 if unit == '万':
                     amount *= 10000
                 return '限制大额', int(amount)
-            return '限制大额', 10000  # 默认1万
+            # [v7.3] 东财只写“限制大额申购”不带具体金额时，绝不硬编码编造 10000；-2 表示“限额待查公告”
+            return '限制大额', -2
         if '开放' in sgzt:
             return '开放申购', 999999999
         

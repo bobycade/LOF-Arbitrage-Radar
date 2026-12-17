@@ -341,6 +341,16 @@ def api_get_favorites():
                 'nav_date': fd.get('nav_date', ''),
                 'market_price': fd.get('market_price'),
                 'nav': fd.get('nav'),
+                'inav': fd.get('inav'),
+                'is_inav': fd.get('is_inav', 0),
+                'inav_time': fd.get('inav_time', ''),
+                'amount': fd.get('amount', 0),
+                'net_premium_on_market': fd.get('net_premium_on_market'),
+                'price_source': fd.get('price_source', ''),
+                'nav_source': fd.get('nav_source', ''),
+                'purchase_limit': fd.get('purchase_limit'),
+                'shared_quota_classes': fd.get('shared_quota_classes', ''),
+                'est_daily_gross_cny': fd.get('est_daily_gross_cny'),
                 'premium_rate': fd.get('premium_rate') or fd.get('discount_rate') or '-',
                 'profit_after_fee': fd.get('profit_after_fee') or fd.get('discount_profit') or 0,
                 'purchase_status': fd.get('purchase_status', ''),
@@ -349,7 +359,7 @@ def api_get_favorites():
         else:
             enriched.append(base)
 
-    return jsonify({'success': True, 'data': enriched})
+    return jsonify({'success': True, 'data': enriched, 'latest_nav_date': db.get_latest_nav_date()})
 
 
 @app.route('/api/favorites', methods=['POST'])
@@ -412,8 +422,12 @@ def _do_refresh_job():
         check_alerts(fund_data_list)
 
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        # 获取净值日期
-        nav_date = fund_data_list[0].get('nav_date', '') if fund_data_list else ''
+        # 获取活跃池最新有效净值日期
+        valid_dates = [
+            f.get('nav_date', '') for f in fund_data_list
+            if re.match(r'^\d{4}-\d{2}-\d{2}$', str(f.get('nav_date', '')))
+        ]
+        nav_date = max(valid_dates) if valid_dates else ''
         refresh_status['last_refresh'] = now
         refresh_status['count'] = len(fund_data_list)
         refresh_status['nav_date'] = nav_date
@@ -456,14 +470,14 @@ def get_premium_funds():
             limit = 30
         funds = db.get_all_premium_funds(limit, fund_type or None)
 
-        nav_date = ''
-        if funds:
-            nav_date = funds[0].get('nav_date', '')
+        latest_nav_date = db.get_latest_nav_date()
+        nav_date = latest_nav_date or (funds[0].get('nav_date', '') if funds else '')
 
         # 未登录时隐藏部分敏感字段
         if not is_logged_in():
             for f in funds:
                 f['purchase_limit'] = None
+                f['est_daily_gross_cny'] = None
                 # 标记为预览数据
                 f['_preview'] = True
 
@@ -471,6 +485,7 @@ def get_premium_funds():
             'success': True,
             'data': funds,
             'nav_date': nav_date,
+            'latest_nav_date': latest_nav_date,
             'logged_in': is_logged_in(),
             'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         })
@@ -490,19 +505,20 @@ def get_discount_funds():
             limit = 30
         funds = db.get_all_discount_funds(limit)
 
-        nav_date = ''
-        if funds:
-            nav_date = funds[0].get('nav_date', '')
+        latest_nav_date = db.get_latest_nav_date()
+        nav_date = latest_nav_date or (funds[0].get('nav_date', '') if funds else '')
 
         if not is_logged_in():
             for f in funds:
                 f['purchase_limit'] = None
+                f['est_daily_gross_cny'] = None
                 f['_preview'] = True
 
         return jsonify({
             'success': True,
             'data': funds,
             'nav_date': nav_date,
+            'latest_nav_date': latest_nav_date,
             'logged_in': is_logged_in(),
             'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         })
@@ -522,9 +538,8 @@ def get_qdii_funds():
             limit = 30
         funds = db.get_qdii_funds(limit, fund_type or None)
 
-        nav_date = ''
-        if funds:
-            nav_date = funds[0].get('nav_date', '')
+        latest_nav_date = db.get_latest_nav_date()
+        nav_date = latest_nav_date or (funds[0].get('nav_date', '') if funds else '')
 
         if not is_logged_in():
             for f in funds:
@@ -534,6 +549,7 @@ def get_qdii_funds():
             'success': True,
             'data': funds,
             'nav_date': nav_date,
+            'latest_nav_date': latest_nav_date,
             'logged_in': is_logged_in(),
             'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         })
@@ -626,6 +642,7 @@ def search_funds():
             'success': True,
             'data': results,
             'count': len(results),
+            'latest_nav_date': db.get_latest_nav_date(),
             'logged_in': is_logged_in()
         })
 

@@ -72,7 +72,7 @@ class ArbitrageCalculator:
             if is_suspended:
                 net_return = premium_rate - 1.5 - (self.TRADING_COMMISSION * 100)
 
-            # [v3.0] 单账户单日预估毛利（元）与“蚊子肉”过滤
+            # [v3.0] 单账户单日预估毛利（元）与“蚊子肉”过滤（purchase_limit == -2 表示限额未知待查公告，不误判为蚊子肉）
             is_limited = purchase_status in ('限制大额', '限额') and purchase_limit and 0 < purchase_limit < 999999999
             est_daily_gross_cny = (
                 round(purchase_limit * (net_return / 100.0), 2)
@@ -109,6 +109,8 @@ class ArbitrageCalculator:
                         suggestion += f'，限额{purchase_limit}元/日'
                     if est_daily_gross_cny is not None:
                         suggestion += f'（单户约{est_daily_gross_cny:.2f}元）'
+                elif purchase_limit == -2:
+                    suggestion += '，限额待查公告'
                 else:
                     suggestion += '，有限额'
             if shared_classes:

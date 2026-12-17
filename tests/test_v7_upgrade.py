@@ -245,6 +245,148 @@ class TestDatabaseFreshnessV72(unittest.TestCase):
             self.assertEqual([r['code'] for r in top], ['166011'])
             self.assertEqual([r['code'] for r in all_f], ['166011'])
             self.assertEqual(stats['total_funds'], 1)
+            self.assertEqual(db.get_latest_nav_date(), '2026-12-17')
+
+
+class TestAccuracyOverhaulV73(unittest.TestCase):
+    def test_hithink_nav_reconciliation_upgrades_stale_eastmoney(self):
+        fake_ht = MagicMock()
+        fake_ht.enabled = True
+        fake_ht.backend = 'rest'
+        fake_ht.get_nav_snapshot_batch.return_value = {
+            '161226': {'unit_nav': 1.1347, 'adj_nav': 1.1347},
+            '169201': {'unit_nav': 1.1912, 'adj_nav': 1.1912},
+        }
+        fake_ht.get_latest_nav_with_date.return_value = {
+            'nav': 1.1912, 'acc_nav': 1.1912, 'nav_date': '2026-12-17',
+            'nav_change_pct': 1.40, 'source': 'hithink',
+        }
+        fetcher = DataFetcher(hithink_provider=fake_ht)
+        nav_map = {
+            '161226': {'nav': 1.1347, 'nav_date': '2026-12-17', 'nav_change_pct': -0.79, 'purchase_status': '暂停申购', 'redemption_status': '开放赎回'},
+            '169201': {'nav': 1.1748, 'nav_date': '2026-12-16', 'nav_change_pct': -0.54, 'purchase_status': '开放申购', 'redemption_status': '开放赎回'},
+        }
+        fetcher._reconcile_nav_with_hithink(['161226', '169201'], nav_map)
+        # Consistent fund verified without calling dated endpoint
+        self.assertEqual(nav_map['161226']['nav_source'], 'hithink+em')
+        # Stale EastMoney fund upgraded to Hithink newer official NAV & date
+        self.assertAlmostEqual(nav_map['169201']['nav'], 1.1912)
+        self.assertEqual(nav_map['169201']['nav_date'], '2026-12-17')
+        self.assertEqual(nav_map['169201']['nav_source'], 'hithink')
+        fake_ht.get_latest_nav_with_date.assert_called_once_with('169201')
+
+    def test_unknown_large_limit_not_fabricated_as_10000(self):
+        status, limit = DataFetcher._parse_purchase_status('限制大额申购')
+        self.assertEqual(status, '限制大额')
+        self.assertEqual(limit, -2)
+
+        calc = ArbitrageCalculator(min_profit_cny=5.0)
+        res = calc.calculate_premium_arbitrage({
+            'code': '164824', 'name': '工银印度', 'type': 'QDII',
+            'premium_rate': 3.5, 'purchase_fee': 0.0015, 'purchase_fee_standard': 0.015,
+            'purchase_status': '限制大额', 'purchase_limit': -2,
+            'redemption_status': '开放赎回', 'amount': 5000000,
+        })
+        self.assertIsNone(res['est_daily_gross_cny'])
+        self.assertTrue(res['can_arbitrage'])
+        self.assertIn('待查公告', res['suggestion'])
+        self.assertAlmostEqual(res['net_return_on_market'], 1.95)
+
+    def test_qdii_benchmark_strict_date_guard_prevents_double_counting(self):
+        fake_ht = MagicMock()
+        fake_ht.enabled = False
+        fetcher = DataFetcher(hithink_provider=fake_ht)
+        funds = [
+            {'code': '160719', 'name': '嘉实黄金', 'type': 'QDII'},
+            {'code': '161130', 'name': '易方达纳指100', 'type': 'QDII'},
+        ]
+        with patch.object(fetcher, 'get_market_prices_batch', return_value={
+            '160719': {'price': 1.613, 'change_pct': -0.5, 'volume': 10000, 'amount': 2000000, 'source': 'hithink'},
+            '161130': {'price': 4.384, 'change_pct': 1.0, 'volume': 20000, 'amount': 8000000, 'source': 'hithink'},
+        }), patch.object(fetcher, 'get_fund_nav_info', side_effect=lambda c: {
+            '160719': {'nav': 1.631, 'nav_date': '2026-12-15', 'nav_change_pct': 0.1, 'purchase_status': '暂停申购', 'redemption_status': '开放赎回'},
+            '161130': {'nav': 3.9556, 'nav_date': '2026-12-16', 'nav_change_pct': 1.9, 'purchase_status': '暂停申购', 'redemption_status': '开放赎回'},
+        }[c]), patch.object(fetcher, '_fetch_qdii_benchmarks', return_value={
+            'usGLD': {'date': '2026-12-16', 'chg_pct': -1.19, 'price': 335.09},
+            'usQQQ': {'date': '2026-12-16', 'chg_pct': 1.98, 'price': 638.94},
+        }), patch('data_fetcher.is_market_closed', return_value=True):
+            rows = {r['code']: r for r in fetcher.fetch_all_data(funds)}
+
+        # 160719 (nav_date 12-15 < bm_date 12-16) MUST apply GLD -1.19%
+        self.assertTrue(rows['160719']['is_inav'])
+        self.assertAlmostEqual(rows['160719']['inav'], round(1.631 * (1 - 0.0119), 4))
+        self.assertIn('黄金GLD', rows['160719']['inav_time'])
+        self.assertIn('+est', rows['160719']['nav_source'])
+
+        # 161130 (nav_date 12-16 == bm_date 12-16) MUST NOT double-count QQQ
+        self.assertFalse(rows['161130']['is_inav'])
+        self.assertAlmostEqual(rows['161130']['inav'], 3.9556)
+        self.assertEqual(rows['161130']['inav_time'], '')
+
+    def test_db_v7_migration_and_new_fields_persisted(self):
+        import sqlite3
+        import tempfile
+        from database import DatabaseManager
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, 'legacy_v6.db')
+            # Simulate an existing v6 DB without v7 columns
+            conn = sqlite3.connect(db_path)
+            conn.execute('''
+                CREATE TABLE premium_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fund_code TEXT NOT NULL, fund_name TEXT, fund_type TEXT,
+                    market_price REAL, market_change_pct REAL DEFAULT 0,
+                    nav REAL, nav_date TEXT, inav REAL, is_inav INTEGER DEFAULT 0,
+                    inav_time TEXT DEFAULT '', premium_rate REAL, discount_rate REAL,
+                    purchase_status TEXT DEFAULT '未知', purchase_limit INTEGER DEFAULT 0,
+                    redemption_status TEXT DEFAULT '未知', net_premium_return REAL DEFAULT 0,
+                    net_discount_return REAL DEFAULT 0, nav_change_pct REAL DEFAULT 0,
+                    data_date TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            conn.execute('CREATE UNIQUE INDEX idx_unique_fund_navdate ON premium_history(fund_code, nav_date)')
+            conn.execute('CREATE TABLE db_version (version INTEGER PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP)')
+            conn.execute('INSERT INTO db_version (version) VALUES (6)')
+            conn.execute('''
+                INSERT INTO premium_history (fund_code, fund_name, fund_type, market_price, nav, nav_date, timestamp)
+                VALUES ('160001', '历史保留行', '股票', 1.1, 1.0, '2026-10-01', '2026-10-01 15:00:00')
+            ''')
+            conn.commit()
+            conn.close()
+
+            # Opening DatabaseManager must auto-migrate v6 -> v7 with zero row deletion
+            db = DatabaseManager(db_path=db_path)
+            db.insert_data([{
+                'code': '501312', 'name': '华宝海外科技', 'type': 'QDII',
+                'market_price': 2.114, 'market_change_pct': 1.2,
+                'nav': 2.0408, 'nav_date': '2026-12-16', 'inav': 2.0408,
+                'is_inav': False, 'inav_time': '',
+                'premium_rate': 3.59, 'discount_rate': -3.59,
+                'purchase_status': '限制大额', 'purchase_limit': 20,
+                'redemption_status': '开放赎回', 'nav_change_pct': 0.5,
+                'data_date': '2026-12-16', 'amount': 25600000.0,
+                'price_source': 'hithink', 'nav_source': 'hithink+em',
+                'shared_quota_classes': ['A', 'C'],
+                'premium_arbitrage': {'net_return': 3.39, 'net_return_on_market': 2.04, 'est_daily_gross_cny': 0.68},
+                'discount_arbitrage': {'net_return': -5.14},
+            }])
+
+            qdii = db.get_qdii_funds()
+            self.assertEqual(len(qdii), 1)
+            row = qdii[0]
+            self.assertAlmostEqual(row['amount'], 25600000.0)
+            self.assertAlmostEqual(row['net_premium_on_market'], 2.04)
+            self.assertEqual(row['price_source'], 'hithink')
+            self.assertEqual(row['nav_source'], 'hithink+em')
+            self.assertEqual(row['shared_quota_classes'], 'A/C')
+            self.assertAlmostEqual(row['est_daily_gross_cny'], 0.68)
+
+            # Historical row preserved untouched
+            conn = sqlite3.connect(db_path)
+            cnt = conn.execute("SELECT COUNT(*) FROM premium_history WHERE fund_code='160001'").fetchone()[0]
+            conn.close()
+            self.assertEqual(cnt, 1)
 
 
 class TestAlertFilterLogic(unittest.TestCase):

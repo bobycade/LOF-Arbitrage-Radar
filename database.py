@@ -10,6 +10,7 @@ LOF套利雷达 - 数据库管理模块 v5.0
 15. [v6.0] premium_history 去重 + (fund_code, nav_date) 唯一索引，INSERT OR REPLACE 真正生效
 16. [v6.0] set_config 支持插入新 key；新增进程级单例 get_db()
 17. [v7.2] 排行榜与全量查询增加新鲜度子查询 ACTIVE_LATEST_SUBQUERY，过滤历史陈旧僵尸记录（保留原历史行零删除）
+18. [v7.3] DB v7 幂等迁移：落盘成交额 amount、场内标准费率净收益 net_premium_on_market、价/净值来源、共享额度与单户毛利
 """
 import sqlite3
 from datetime import datetime, timedelta
@@ -19,7 +20,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 logger = logging.getLogger(__name__)
 
 # 数据库版本号，用于迁移判断
-DB_VERSION = 6
+DB_VERSION = 7
 
 # [v7.2] 活跃基金最新快照子查询：锚定库内最新一次完整刷新批次时间与最新有效净值日期（而非当前系统时间），
 # 既确保周末/长假期间展示最近交易日活跃数据，又严格过滤已退市/场外伪报价等历史陈旧僵尸记录。
@@ -76,7 +77,13 @@ class DatabaseManager:
                 net_discount_return REAL DEFAULT 0,
                 nav_change_pct REAL DEFAULT 0,
                 data_date TEXT,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                amount REAL DEFAULT 0,
+                net_premium_on_market REAL,
+                price_source TEXT DEFAULT '',
+                nav_source TEXT DEFAULT '',
+                shared_quota_classes TEXT DEFAULT '',
+                est_daily_gross_cny REAL
             )
         ''')
 
@@ -201,11 +208,16 @@ class DatabaseManager:
                     disc = fund.get('discount_arbitrage', {})
                     net_prem = prem.get('net_return', 0) if isinstance(prem, dict) else 0
                     net_disc = disc.get('net_return', 0) if isinstance(disc, dict) else 0
+                    net_prem_mkt = prem.get('net_return_on_market') if isinstance(prem, dict) else None
+                    est_gross_cny = prem.get('est_daily_gross_cny') if isinstance(prem, dict) else None
 
-                    # 处理限额：0表示暂停/未知，超大数表示不限
+                    # 处理限额：0=暂停/未知，-1=不限，-2=限大额待查公告，>0=精确元限额
                     limit_val = fund.get('purchase_limit', 0)
                     if limit_val >= 999999999:
                         limit_val = -1  # -1表示不限
+
+                    shared_raw = fund.get('shared_quota_classes') or []
+                    shared_str = '/'.join(str(x) for x in shared_raw) if isinstance(shared_raw, (list, tuple)) else str(shared_raw)
 
                     cursor.execute('''
                         INSERT OR REPLACE INTO premium_history
@@ -213,8 +225,10 @@ class DatabaseManager:
                          nav, nav_date, inav, is_inav, inav_time,
                          premium_rate, discount_rate, purchase_status, purchase_limit,
                          redemption_status, net_premium_return, net_discount_return,
-                         nav_change_pct, data_date, timestamp)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         nav_change_pct, data_date, timestamp,
+                         amount, net_premium_on_market, price_source, nav_source,
+                         shared_quota_classes, est_daily_gross_cny)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ''', (
                         fund['code'], fund['name'], fund['type'],
                         fund.get('market_price', 0),
@@ -232,7 +246,13 @@ class DatabaseManager:
                         round(net_prem, 2), round(net_disc, 2),
                         fund.get('nav_change_pct', 0),
                         fund.get('data_date', ''),
-                        current_time
+                        current_time,
+                        float(fund.get('amount', 0) or 0),
+                        round(net_prem_mkt, 2) if net_prem_mkt is not None else None,
+                        str(fund.get('price_source', '') or ''),
+                        str(fund.get('nav_source', '') or ''),
+                        shared_str,
+                        round(est_gross_cny, 2) if est_gross_cny is not None else None,
                     ))
                     inserted += 1
                 except Exception as e:
@@ -254,12 +274,26 @@ class DatabaseManager:
         conn.close()
         return row[0] if row and row[0] else None
 
+    def get_latest_nav_date(self):
+        """获取当前活跃池的最新有效净值日期（YYYY-MM-DD），用于前端识别落后旧净值"""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            cursor.execute(f'SELECT MAX(nav_date) FROM premium_history WHERE id IN ({ACTIVE_LATEST_SUBQUERY})')
+            row = cursor.fetchone()
+            conn.close()
+            return row[0] if row and row[0] else ''
+        except Exception:
+            return ''
+
     def _format_limit(self, limit_val):
         """格式化限额显示"""
         if limit_val is None or limit_val == 0:
             return '--'
         if limit_val == -1:
             return '不限'
+        if limit_val == -2:
+            return '待查公告'
         if limit_val >= 10000:
             return f'{limit_val / 10000:.0f}万'
         return f'{limit_val}'
@@ -274,10 +308,13 @@ class DatabaseManager:
             cursor.execute(f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
-                       inav, is_inav, premium_rate,
+                       inav, is_inav, inav_time, premium_rate,
                        net_premium_return as profit_after_fee,
+                       net_premium_on_market,
                        purchase_status, purchase_limit, redemption_status as redeem_status,
-                       data_date, nav_change_pct
+                       data_date, nav_change_pct,
+                       amount, price_source, nav_source,
+                       shared_quota_classes, est_daily_gross_cny
                 FROM premium_history
                 WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
@@ -303,12 +340,15 @@ class DatabaseManager:
             sql = f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
-                       inav, is_inav,
+                       inav, is_inav, inav_time,
                        premium_rate, discount_rate,
                        net_premium_return as profit_after_fee,
+                       net_premium_on_market,
                        net_discount_return as discount_profit,
                        purchase_status, purchase_limit, redemption_status as redeem_status,
-                       data_date, nav_change_pct
+                       data_date, nav_change_pct,
+                       amount, price_source, nav_source,
+                       shared_quota_classes, est_daily_gross_cny
                 FROM premium_history
                 WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
@@ -338,10 +378,13 @@ class DatabaseManager:
             cursor.execute(f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
-                       inav, is_inav, discount_rate,
+                       inav, is_inav, inav_time, discount_rate,
                        net_discount_return as profit_after_fee,
+                       net_premium_on_market,
                        purchase_status, purchase_limit, redemption_status as redeem_status,
-                       data_date, nav_change_pct
+                       data_date, nav_change_pct,
+                       amount, price_source, nav_source,
+                       shared_quota_classes, est_daily_gross_cny
                 FROM premium_history
                 WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
@@ -367,10 +410,13 @@ class DatabaseManager:
             cursor.execute(f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
-                       inav, is_inav, discount_rate,
+                       inav, is_inav, inav_time, discount_rate,
                        net_discount_return as profit_after_fee,
+                       net_premium_on_market,
                        purchase_status, purchase_limit, redemption_status as redeem_status,
-                       data_date, nav_change_pct
+                       data_date, nav_change_pct,
+                       amount, price_source, nav_source,
+                       shared_quota_classes, est_daily_gross_cny
                 FROM premium_history
                 WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type != 'QDII'
@@ -396,12 +442,15 @@ class DatabaseManager:
             sql = f'''
                 SELECT fund_code as code, fund_name as name, fund_type as type,
                        market_price, market_change_pct, nav, nav_date,
-                       inav, is_inav,
+                       inav, is_inav, inav_time,
                        premium_rate, discount_rate,
                        net_premium_return as profit_after_fee,
+                       net_premium_on_market,
                        net_discount_return as discount_profit,
                        purchase_status, purchase_limit, redemption_status as redeem_status,
-                       data_date, nav_change_pct
+                       data_date, nav_change_pct,
+                       amount, price_source, nav_source,
+                       shared_quota_classes, est_daily_gross_cny
                 FROM premium_history
                 WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
                 AND fund_type = 'QDII'
@@ -459,10 +508,13 @@ class DatabaseManager:
                        inav, is_inav, inav_time,
                        premium_rate, discount_rate,
                        net_premium_return AS profit_after_fee,
+                       net_premium_on_market,
                        net_discount_return AS discount_profit,
                        purchase_status, purchase_limit,
                        redemption_status AS redeem_status,
-                       nav_change_pct, data_date, timestamp
+                       nav_change_pct, data_date, timestamp,
+                       amount, price_source, nav_source,
+                       shared_quota_classes, est_daily_gross_cny
                 FROM premium_history
                 WHERE id IN ({ACTIVE_LATEST_SUBQUERY})
             ''')
@@ -791,25 +843,43 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"  迁移users表字段失败: {e}")
 
-        # v5→v6: premium_history 去重并建立唯一索引，使 INSERT OR REPLACE 真正生效（幂等，可重复执行）
-        try:
-            # 1) 先去重：同一天同基金只保留 id 最大（最新）的一条
-            cursor.execute('''
-                DELETE FROM premium_history
-                WHERE id NOT IN (
-                    SELECT MAX(id) FROM premium_history GROUP BY fund_code, nav_date
-                )
-            ''')
-            logger.info(f"  迁移: premium_history 历史数据去重，删除 {cursor.rowcount} 条重复记录")
+        # v5→v6: premium_history 去重并建立唯一索引（仅从 <6 升级时执行，避免重复扫描/删除）
+        if from_version < 6:
+            try:
+                cursor.execute('''
+                    DELETE FROM premium_history
+                    WHERE id NOT IN (
+                        SELECT MAX(id) FROM premium_history GROUP BY fund_code, nav_date
+                    )
+                ''')
+                logger.info(f"  迁移: premium_history 历史数据去重，删除 {cursor.rowcount} 条重复记录")
 
-            # 2) 再建唯一索引：fund_code + nav_date
-            cursor.execute('''
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_fund_navdate
-                ON premium_history(fund_code, nav_date)
-            ''')
-            logger.info("  迁移: premium_history 建立 (fund_code, nav_date) 唯一索引")
+                cursor.execute('''
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_fund_navdate
+                    ON premium_history(fund_code, nav_date)
+                ''')
+                logger.info("  迁移: premium_history 建立 (fund_code, nav_date) 唯一索引")
+            except Exception as e:
+                logger.error(f"  迁移premium_history唯一索引失败: {e}")
+
+        # v6→v7: [v7.3] 幂等扩展 premium_history 准确度与实操字段（零删损）
+        try:
+            cursor.execute("PRAGMA table_info(premium_history)")
+            ph_cols = {row[1] for row in cursor.fetchall()}
+            v7_columns = [
+                ('amount', 'REAL DEFAULT 0'),
+                ('net_premium_on_market', 'REAL'),
+                ('price_source', 'TEXT DEFAULT ""'),
+                ('nav_source', 'TEXT DEFAULT ""'),
+                ('shared_quota_classes', 'TEXT DEFAULT ""'),
+                ('est_daily_gross_cny', 'REAL'),
+            ]
+            for col_name, col_ddl in v7_columns:
+                if col_name not in ph_cols:
+                    cursor.execute(f'ALTER TABLE premium_history ADD COLUMN {col_name} {col_ddl}')
+                    logger.info(f"  迁移: premium_history 添加 {col_name} 字段")
         except Exception as e:
-            logger.error(f"  迁移premium_history唯一索引失败: {e}")
+            logger.error(f"  迁移premium_history v7 字段失败: {e}")
 
     # ==================== 操作日志 (v5.0) ====================
 

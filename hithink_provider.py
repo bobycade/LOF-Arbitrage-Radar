@@ -13,6 +13,7 @@ every method fails gracefully so `DataFetcher` seamlessly falls back to EastMone
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -248,6 +249,95 @@ class HithinkProvider:
                         "source": "hithink",
                     }
         return prices
+
+    def get_nav_snapshot_batch(
+        self, fund_codes: Sequence[str], max_workers: int = 5, ttl: int = 300
+    ) -> Dict[str, Dict[str, float]]:
+        """Batch fetch latest official unit/adj NAV from Hithink (20 codes/batch).
+
+        Note: `nav-snapshot` omits `nav_date`; callers should cross-check against a dated
+        source (e.g. EastMoney LSJZ) and only query `get_latest_nav_with_date()` on mismatches.
+        """
+        if not self.enabled or not fund_codes:
+            return {}
+        clean_codes = [str(c).strip() for c in fund_codes if str(c).strip()]
+        thscodes = [to_exchange_thscode(c) for c in clean_codes]
+        batches = list(_chunked(thscodes, 20))
+        out: Dict[str, Dict[str, float]] = {}
+
+        def _fetch_one(batch: List[str]) -> Dict[str, Dict[str, float]]:
+            csv_codes = ",".join(batch)
+            res = self._call(
+                cache_key=f"nav_snap:{csv_codes}",
+                ttl=ttl,
+                cli_args=["fund", "nav-snapshot", "--thscodes", csv_codes],
+                rest_endpoint="/api/fund/performance/nav-snapshot",
+                rest_params={"thscodes": csv_codes},
+            )
+            part: Dict[str, Dict[str, float]] = {}
+            if not res:
+                return part
+            for row in (res.get("data") or {}).get("item") or []:
+                thscode = str(row.get("thscode") or "")
+                ticker = thscode.split(".")[0]
+                u = row.get("unit_nav")
+                if ticker and u is not None and float(u) > 0:
+                    part[ticker] = {
+                        "unit_nav": float(u),
+                        "adj_nav": float(row.get("adj_nav") or u),
+                    }
+            return part
+
+        workers = max(1, min(max_workers, len(batches))) if self.backend == "rest" else 1
+        if workers == 1:
+            for b in batches:
+                out.update(_fetch_one(b))
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                for part in ex.map(_fetch_one, batches):
+                    out.update(part)
+        return out
+
+    def get_latest_nav_with_date(self, fund_code: str, ttl: int = 600) -> Optional[Dict[str, Any]]:
+        """Fetch latest official NAV WITH exact `nav_date` ('YYYY-MM-DD') via `/api/fund/performance/nav`."""
+        if not self.enabled or not fund_code:
+            return None
+        thscode = to_exchange_thscode(fund_code)
+        res = self._call(
+            cache_key=f"nav_week:{thscode}",
+            ttl=ttl,
+            cli_args=["fund", "nav", "--thscode", thscode, "--range", "week", "--nav-type", "unit,adj"],
+            rest_endpoint="/api/fund/performance/nav",
+            rest_params={"thscode": thscode, "range": "week", "nav_type": "unit,adj"},
+        )
+        if not res:
+            return None
+        items = (res.get("data") or {}).get("item") or []
+        valid = []
+        for row in items:
+            ts_ms = row.get("nav_date")
+            u = row.get("unit_nav")
+            if ts_ms and u is not None and float(u) > 0:
+                try:
+                    d_str = datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=CST).strftime("%Y-%m-%d")
+                    valid.append((d_str, float(u), float(row.get("adj_nav") or u)))
+                except Exception:
+                    continue
+        if not valid:
+            return None
+        valid.sort(key=lambda x: x[0])
+        latest_date, latest_nav, latest_adj = valid[-1]
+        nav_change_pct = 0.0
+        if len(valid) >= 2 and valid[-2][2] > 0:
+            # Use adj_nav to avoid false drop on dividend ex-date
+            nav_change_pct = round((latest_adj - valid[-2][2]) / valid[-2][2] * 100.0, 2)
+        return {
+            "nav": latest_nav,
+            "acc_nav": latest_adj,
+            "nav_date": latest_date,
+            "nav_change_pct": nav_change_pct,
+            "source": "hithink",
+        }
 
     def get_qdii_quota_map(self, tabs: Sequence[str] = ("remen",), ttl: int = 1800) -> Dict[str, Dict[str, Any]]:
         """Fetch official QDII quota limits (yuan) and shared quota classes (`classify`)."""
