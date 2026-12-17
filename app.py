@@ -645,7 +645,7 @@ def check_alerts(fund_data_list):
     for fund in fund_data_list:
         try:
             prem = fund.get('premium_arbitrage', {})
-            if isinstance(prem, dict) and prem.get('net_return', 0) >= threshold:
+            if isinstance(prem, dict) and prem.get('can_arbitrage') and prem.get('net_return', 0) >= threshold:
                 fund_key = f"{fund['code']}_premium"
                 if fund_key not in alerted_funds:
                     alert_premium.append({
@@ -654,12 +654,14 @@ def check_alerts(fund_data_list):
                         'premium_rate': fund.get('premium_rate', 0), 'discount_rate': fund.get('discount_rate', 0),
                         'net_return': prem.get('net_return', 0),
                         'purchase_status': fund.get('purchase_status', '未知'),
+                        'purchase_limit': fund.get('purchase_limit', 0),
+                        'est_daily_gross_cny': prem.get('est_daily_gross_cny'),
                         'suggestion': prem.get('suggestion', ''),
                     })
                     alerted_funds.add(fund_key)
 
             disc = fund.get('discount_arbitrage', {})
-            if isinstance(disc, dict) and disc.get('net_return', 0) >= threshold:
+            if isinstance(disc, dict) and disc.get('can_arbitrage') and disc.get('net_return', 0) >= threshold:
                 fund_key = f"{fund['code']}_discount"
                 if fund_key not in alerted_funds:
                     alert_discount.append({

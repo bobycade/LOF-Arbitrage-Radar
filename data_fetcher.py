@@ -1,12 +1,17 @@
 """
-LOF套利雷达 - 数据采集模块 v6.0
-修复:
+LOF套利雷达 - 数据采集模块 v7.0
+升级与修复:
 1. 使用 LSJZ API 获取申购状态（SGZT/SHZT字段），不再爬网页
 2. 获取净值日期（FSRQ），区分iNAV和NAV
 3. 获取申购限额信息
 4. [v6.0] NAV/iNAV 采集改线程池并发；requests.get 直连避免 Session 线程安全问题
 5. [v6.0] 折价套利赎回费默认 1.5%（T+1 赎回，持有<7天惩罚性费率）
 6. [v6.0] 法定节假日休市判断；结果附带当日成交额 amount
+7. [v7.0] 接入同花顺官方 Financial-API 双源架构（Hithink 主源 + 东财自动降级兜底）：
+   - 场内实时价格快照优先走同花顺官方批量接口（100只/批，零反爬）
+   - 修复东财降级路径 high/low 字段错位（f15=最高, f16=最低, f17=今开）
+   - 叠加同花顺 QDII 精准元限额（quota）与共享额度类别（classify）
+   - 对高溢价候选标的读取同花顺真实费率（区分场外1折与场内标准费率，24h缓存）
 """
 import requests
 import json
@@ -16,6 +21,8 @@ import time
 import logging
 import concurrent.futures
 from datetime import datetime
+
+from hithink_provider import HithinkProvider
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +57,13 @@ def is_market_closed(now):
 
 
 class DataFetcher:
-    def __init__(self):
+    def __init__(self, hithink_provider=None):
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Referer': 'https://fund.eastmoney.com/',
         })
+        self.hithink = hithink_provider if hithink_provider is not None else HithinkProvider()
         self._lof_cache = None
         self._lof_cache_time = None
 
@@ -103,7 +111,28 @@ class DataFetcher:
         return '股票'
 
     def get_market_prices_batch(self, fund_codes):
-        """批量获取场内实时价格（东方财富 ulist.np 批量接口）"""
+        """批量获取场内实时价格（v7.0: 同花顺官方主源优先 + 东方财富 ulist.np 自动降级补缺）"""
+        prices = {}
+
+        # 主源：同花顺官方 fund/market/snapshot（100只/批，零反爬、字段语义准确）
+        if self.hithink and self.hithink.enabled:
+            ht_prices = self.hithink.get_market_prices_batch(fund_codes)
+            if ht_prices:
+                prices.update(ht_prices)
+                logger.info(f"同花顺主源获取场内价格: {len(ht_prices)}/{len(fund_codes)} 只")
+
+        # 兜底补缺：对主源未覆盖或主源禁用/失败的标的自动回退东方财富
+        missing_codes = [c for c in fund_codes if c not in prices]
+        if missing_codes:
+            em_prices = self._get_market_prices_eastmoney(missing_codes)
+            prices.update(em_prices)
+            if em_prices:
+                logger.info(f"东财兜底补齐场内价格: {len(em_prices)}/{len(missing_codes)} 只")
+
+        return prices
+
+    def _get_market_prices_eastmoney(self, fund_codes):
+        """东方财富 ulist.np 批量接口（降级兜底；v7.0 修复 f15=最高/f16=最低/f17=今开）"""
         prices = {}
         batch_size = 100
         for i in range(0, len(fund_codes), batch_size):
@@ -124,17 +153,19 @@ class DataFetcher:
                         price = item.get('f2')
                         if price and float(price) > 0:
                             # f2=最新价, f3=涨跌幅%, f4=涨跌额, f5=成交量, f6=成交额
-                            # f16=最高, f17=最低
+                            # f15=最高, f16=最低, f17=今开
                             prices[code] = {
                                 'price': float(price),
                                 'change_pct': float(item.get('f3', 0) or 0),
                                 'volume': item.get('f5', 0),
-                                'amount': item.get('f6', 0),
-                                'high': float(item.get('f16', 0) or 0),
-                                'low': float(item.get('f17', 0) or 0),
+                                'amount': float(item.get('f6', 0) or 0),
+                                'high': float(item.get('f15', 0) or 0),
+                                'low': float(item.get('f16', 0) or 0),
+                                'open': float(item.get('f17', 0) or 0),
+                                'source': 'eastmoney',
                             }
             except Exception as e:
-                logger.error(f"批量价格获取失败(batch {i}): {e}")
+                logger.error(f"东财批量价格获取失败(batch {i}): {e}")
             time.sleep(0.3)
         return prices
 
@@ -262,12 +293,19 @@ class DataFetcher:
                         logger.info(f"iNAV进度: {i + 1}/{len(codes)}")
             logger.info(f"获取到 {len(inav_map)} 只iNAV")
 
+        # Step 3.5: 获取同花顺官方 QDII 精准限额与共享额度类别（半小时缓存，1 次调用）
+        qdii_quota_map = {}
+        if self.hithink and self.hithink.enabled:
+            qdii_quota_map = self.hithink.get_qdii_quota_map()
+            if qdii_quota_map:
+                logger.info(f"同花顺 QDII 精准限额加载: {len(qdii_quota_map)} 只")
+
         # Step 4: 合并数据
         for fund in fund_list:
             code = fund['code']
             price_info = prices.get(code)
             nav_info = nav_info_map.get(code)
-            
+
             if not price_info or not nav_info:
                 continue
 
@@ -295,18 +333,37 @@ class DataFetcher:
             premium_rate = round((market_price - ref_nav) / ref_nav * 100, 2)
             discount_rate = round((ref_nav - market_price) / ref_nav * 100, 2)
 
-            # 解析申购状态
+            # 解析申购状态（东财 LSJZ + 同花顺 QDII 精准限额叠加）
             sgzt = nav_info.get('purchase_status', '')
             shzt = nav_info.get('redemption_status', '')
             purchase_status, purchase_limit = self._parse_purchase_status(sgzt)
             redemption_status = self._parse_redemption_status(shzt)
 
-            # 费率（默认值，实际费率因基金而异）
-            # A类: 申购费 0.12%~1.5%, 赎回费随持有时间递减
-            # 这里用保守估计
-            purchase_fee = 0.0012  # 0.12%（大部分LOF申购费1折后约0.12%）
-            if fund['type'] == 'QDII':
-                purchase_fee = 0.0015  # QDII略高
+            shared_quota_classes = []
+            qinfo = qdii_quota_map.get(code)
+            if qinfo:
+                shared_quota_classes = qinfo.get('shared_quota_classes') or []
+                if purchase_status != '暂停申购':
+                    if qinfo.get('is_unlimited'):
+                        purchase_status = '开放申购'
+                        purchase_limit = 999999999
+                    elif qinfo.get('quota_cny') is not None:
+                        purchase_status = '限制大额'
+                        purchase_limit = int(round(qinfo['quota_cny']))
+
+            # 费率：默认保守值；对潜在套利候选（|溢价|>=1.5%）按24h缓存读取同花顺真实费率
+            purchase_fee = 0.0015 if fund['type'] == 'QDII' else 0.0012
+            purchase_fee_standard = 0.015 if fund['type'] == 'QDII' else 0.012
+            redemption_fee = 0.015
+            if self.hithink and self.hithink.enabled and (premium_rate >= 1.5 or discount_rate >= 1.5):
+                real_fees = self.hithink.get_fund_fees(code)
+                if real_fees:
+                    if real_fees.get('purchase_fee_discounted') is not None:
+                        purchase_fee = real_fees['purchase_fee_discounted']
+                    if real_fees.get('purchase_fee_standard') is not None:
+                        purchase_fee_standard = real_fees['purchase_fee_standard']
+                    if real_fees.get('redemption_fee_lt7d') is not None:
+                        redemption_fee = real_fees['redemption_fee_lt7d']
 
             results.append({
                 'code': code,
@@ -314,6 +371,7 @@ class DataFetcher:
                 'type': fund['type'],
                 'market_price': round(market_price, 4),
                 'market_change_pct': round(price_info.get('change_pct', 0), 2),
+                'price_source': price_info.get('source', 'eastmoney'),
                 'nav': round(nav, 4),          # 最新收盘净值
                 'nav_date': nav_date,           # 净值日期
                 'inav': round(ref_nav, 4),      # 参考净值（交易时间=iNAV，非交易时间=NAV）
@@ -323,9 +381,11 @@ class DataFetcher:
                 'discount_rate': discount_rate,
                 'purchase_status': purchase_status,
                 'purchase_limit': purchase_limit,
+                'shared_quota_classes': shared_quota_classes,
                 'redemption_status': redemption_status,
                 'purchase_fee': purchase_fee,
-                'redemption_fee': 0.015,  # 折价套利为"场内买入→T+1即赎回"，持有期<7天，适用1.5%惩罚性赎回费
+                'purchase_fee_standard': purchase_fee_standard,
+                'redemption_fee': redemption_fee,  # 折价套利持有期<7天，适用惩罚性赎回费
                 'amount': price_info.get('amount', 0),  # 当日成交额，0 表示无成交（可能停牌）
                 'data_date': display_date,
                 'nav_change_pct': round(nav_info.get('nav_change_pct', 0), 2),

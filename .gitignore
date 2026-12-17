@@ -5,6 +5,7 @@ config.env
 
 # 数据库文件
 *.db
+data/hithink_cache/
 
 # Python 缓存
 __pycache__/
