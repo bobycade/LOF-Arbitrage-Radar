@@ -364,7 +364,7 @@ function renderTable(type) {
                 <td>${d.type||'-'}</td>
                 <td>${formatNavDateCell(d)}</td>
                 <td>${d.market_price||'-'}</td>
-                <td>${formatTurnover(d.amount)}</td>
+                <td class="turnover-cell">${formatTurnover(d.amount)}</td>
                 <td>${formatRefNavCell(d)}</td>
                 <td class="${parseFloat(d.premium_rate)>0?'profit-positive':'profit-negative'}">${d.premium_rate}%</td>
                 <td class="${parseFloat(d.discount_rate)>0?'profit-positive':'profit-negative'}">${d.discount_rate}%</td>
@@ -380,7 +380,7 @@ function renderTable(type) {
             <td>${d.type||'-'}</td>
             <td>${formatNavDateCell(d)}</td>
             <td>${d.market_price||'-'}</td>
-            <td>${formatTurnover(d.amount)}</td>
+            <td class="turnover-cell">${formatTurnover(d.amount)}</td>
             <td>${formatRefNavCell(d)}</td>
             <td class="${pc}">${d.discount_rate}%</td>
             <td class="${pc}">${formatProfitCell(d, calcBtn, true)}</td>

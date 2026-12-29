@@ -2448,9 +2448,10 @@ body.dark-mode .gg-link:hover { color: #8b9dff; }
     color: #2e7d32;
 }
 
-.turnover-ok { color: inherit; font-variant-numeric: tabular-nums; }
-.turnover-low { color: #ef6c00; font-variant-numeric: tabular-nums; }
-.turnover-zero { color: #d32f2f; font-weight: 600; }
+.turnover-cell { white-space: nowrap; }
+.turnover-ok { color: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.turnover-low { color: #ef6c00; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.turnover-zero { color: #d32f2f; font-weight: 600; white-space: nowrap; }
 
 body.dark-mode .cell-sub { color: #999; }
 body.dark-mode .cell-sub.sub-good { color: #81c784; }
